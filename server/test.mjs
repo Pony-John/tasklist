@@ -1,0 +1,446 @@
+/**
+ * 数据层回归测试（node:test，零依赖）
+ *   node --test server/test.mjs
+ *
+ * 覆盖：铁律 1-5、§8 常见操作、持久化、损坏恢复、HTTP 壳。
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createStore, StoreError, INBOX_ID, localISO, normalizeDueAt } from './store.mjs';
+import { createServer } from './api.mjs';
+
+/** 造一个临时库：时钟每次调用 +1s，保证时间戳与 ID 可预测地递增 */
+function workspace(options = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasklist-'));
+  const file = path.join(dir, 'tasks.json');
+  let cursor = new Date(2026, 11, 4, 9, 0, 0).getTime();
+  const clock = () => { cursor += 1000; return new Date(cursor); };
+  const store = createStore({ file, clock, autosaveMs: 0, ...options });
+  return {
+    store,
+    file,
+    dir,
+    dispose() {
+      try { store.close(); } catch { /* 已关闭 */ }
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function assertSortedIndexes(store, groupId) {
+  const live = store.listTasks({ group_id: groupId });
+  live.forEach((task, index) => {
+    assert.equal(task.sort_index, index + 1, `${task.title} 的 sort_index 应为 ${index + 1}，实际 ${task.sort_index}`);
+  });
+  return live;
+}
+
+// ---------------------------------------------------------------- 初始化
+
+test('首次启动：自动建收集箱并落盘', () => {
+  const ws = workspace();
+  try {
+    assert.equal(ws.store.snapshot().schema_version, 1);
+    const groups = ws.store.listGroups();
+    assert.equal(groups.length, 1);
+    assert.equal(groups[0].group_id, INBOX_ID);
+    assert.equal(groups[0].name, '收集箱');
+    assert.equal(groups[0].sort_index, 1);
+    assert.equal(groups[0].note, null);
+    assert.ok(fs.existsSync(ws.file), '首次启动应写出数据文件');
+    assert.deepEqual(ws.store.validate(), []);
+  } finally { ws.dispose(); }
+});
+
+test('中文与空值：note 空串归一为 null，schema 落盘可读', () => {
+  const ws = workspace();
+  try {
+    const task = ws.store.createTask({ title: '  写日记  ', note: '   ' });
+    assert.equal(task.title, '写日记');
+    assert.equal(task.note, null);
+    const raw = fs.readFileSync(ws.file, 'utf8');
+    assert.ok(raw.includes('"schema_version": 1'));
+    assert.ok(raw.includes('写日记'));
+  } finally { ws.dispose(); }
+});
+
+// ---------------------------------------------------------------- 新建与状态
+
+test('新建任务：默认 normal、序号在组末尾、created_at 为本地 ISO', () => {
+  const ws = workspace();
+  try {
+    const a = ws.store.createTask({ title: 'A' });
+    const b = ws.store.createTask({ title: 'B' });
+    assert.equal(a.group_id, INBOX_ID);
+    assert.equal(a.status, 'normal');
+    assert.equal(a.suspend_reason, null);
+    assert.equal(a.completed_at, null);
+    assert.equal(a.deleted_at, null);
+    assert.equal(a.due_at, null);
+    assert.match(a.created_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/);
+    assert.equal(a.sort_index, 1);
+    assert.equal(b.sort_index, 2);
+    assert.match(a.task_id, /^\d{13}-[a-z0-9]{3,5}$/, 'ID 应为 毫秒时间戳-随机后缀');
+    assert.equal(ws.store.listTasks().length, 2);
+  } finally { ws.dispose(); }
+});
+
+test('完成任务 / 取消完成：completed_at 同步，重复完成幂等', () => {
+  const ws = workspace();
+  try {
+    const task = ws.store.createTask({ title: '写日记' });
+    const done = ws.store.setStatus(task.task_id, 'done');
+    assert.equal(done.status, 'done');
+    assert.match(done.completed_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/);
+    assert.equal(done.suspend_reason, null);
+
+    const again = ws.store.setStatus(task.task_id, 'done');
+    assert.equal(again.completed_at, done.completed_at, '重复完成不应刷新完成时间');
+
+    const undone = ws.store.setStatus(task.task_id, 'normal');
+    assert.equal(undone.status, 'normal');
+    assert.equal(undone.completed_at, null);
+    assert.deepEqual(ws.store.validate(), []);
+  } finally { ws.dispose(); }
+});
+
+test('挂起必须带原因；恢复清空原因；完成态转挂起要清 completed_at', () => {
+  const ws = workspace();
+  try {
+    const task = ws.store.createTask({ title: '文件盖章' });
+
+    assert.throws(() => ws.store.suspendTask(task.task_id, ''), (error) => error.code === 'MISSING_REASON');
+    const suspended = ws.store.suspendTask(task.task_id, ' 等待盖章流程 ');
+    assert.equal(suspended.status, 'suspended');
+    assert.equal(suspended.suspend_reason, '等待盖章流程');
+    assert.equal(suspended.completed_at, null);
+
+    const resumed = ws.store.resumeTask(task.task_id);
+    assert.equal(resumed.status, 'normal');
+    assert.equal(resumed.suspend_reason, null);
+
+    ws.store.setStatus(task.task_id, 'done');
+    const back = ws.store.setStatus(task.task_id, 'suspended', '等对方回话');
+    assert.equal(back.completed_at, null, '转挂起必须清空 completed_at');
+    assert.equal(back.suspend_reason, '等对方回话');
+    assert.deepEqual(ws.store.validate(), []);
+  } finally { ws.dispose(); }
+});
+
+test('非法状态值被拒绝', () => {
+  const ws = workspace();
+  try {
+    const task = ws.store.createTask({ title: 'X' });
+    assert.throws(() => ws.store.setStatus(task.task_id, 'doing'), (error) => error.code === 'BAD_STATUS');
+  } finally { ws.dispose(); }
+});
+
+// ---------------------------------------------------------------- 删除与撤销
+
+test('软删除不删除对象，撤销后位置不变', () => {
+  const ws = workspace();
+  try {
+    const a = ws.store.createTask({ title: 'A' });
+    const b = ws.store.createTask({ title: 'B' });
+    const c = ws.store.createTask({ title: 'C' });
+
+    const deleted = ws.store.deleteTask(b.task_id);
+    assert.ok(deleted.deleted_at);
+    assert.equal(ws.store.listTasks().length, 2, '默认列表应过滤软删除');
+    assert.equal(ws.store.listTasks({ include_deleted: true }).length, 3);
+
+    const d = ws.store.createTask({ title: 'D' });
+    assert.equal(d.sort_index, 4, '软删除项保留占位，新任务接在末尾');
+
+    ws.store.restoreTask(b.task_id);
+    const order = ws.store.listTasks().map((t) => t.title);
+    assert.deepEqual(order, ['A', 'B', 'C', 'D']);
+    assertSortedIndexes(ws.store, INBOX_ID);
+    assert.deepEqual(ws.store.validate(), []);
+  } finally { ws.dispose(); }
+});
+
+// ---------------------------------------------------------------- 排序
+
+test('组内拖拽：整组重写 1..n，已软删的顺延到末尾', () => {
+  const ws = workspace();
+  try {
+    const a = ws.store.createTask({ title: 'A' });
+    const b = ws.store.createTask({ title: 'B' });
+    const c = ws.store.createTask({ title: 'C' });
+    ws.store.deleteTask(b.task_id);
+
+    const live = ws.store.reorderTasks(INBOX_ID, [c.task_id, a.task_id]);
+    assert.deepEqual(live.map((t) => t.title), ['C', 'A']);
+    assert.deepEqual(live.map((t) => t.sort_index), [1, 2]);
+    const all = ws.store.listTasks({ include_deleted: true });
+    assert.equal(all.find((t) => t.task_id === b.task_id).sort_index, 3);
+    assert.deepEqual(ws.store.validate(), []);
+  } finally { ws.dispose(); }
+});
+
+test('组内拖拽：顺序列表必须覆盖全部活任务', () => {
+  const ws = workspace();
+  try {
+    const a = ws.store.createTask({ title: 'A' });
+    ws.store.createTask({ title: 'B' });
+    assert.throws(() => ws.store.reorderTasks(INBOX_ID, [a.task_id]), (error) => error.code === 'BAD_ORDER');
+    assert.throws(() => ws.store.reorderTasks(INBOX_ID, ['nope', a.task_id]), (error) => error.code === 'BAD_ORDER');
+  } finally { ws.dispose(); }
+});
+
+test('分组拖拽：收集箱可移动位置，序号仍连续', () => {
+  const ws = workspace();
+  try {
+    const g1 = ws.store.createGroup({ name: '健身' });
+    const g2 = ws.store.createGroup({ name: 'XX项目' });
+    const ordered = ws.store.reorderGroups([g1.group_id, INBOX_ID, g2.group_id]);
+    assert.deepEqual(ordered.map((g) => g.name), ['健身', '收集箱', 'XX项目']);
+    assert.deepEqual(ordered.map((g) => g.sort_index), [1, 2, 3]);
+    assert.throws(() => ws.store.reorderGroups(['only-one']), (error) => error.code === 'BAD_ORDER');
+  } finally { ws.dispose(); }
+});
+
+// ---------------------------------------------------------------- 跨组
+
+test('跨组移动：只改 group_id，两组序号各自连续', () => {
+  const ws = workspace();
+  try {
+    const group = ws.store.createGroup({ name: '项目' });
+    const a = ws.store.createTask({ title: 'A' });
+    const b = ws.store.createTask({ title: 'B' });
+    const c = ws.store.createTask({ title: 'C' });
+
+    const moved = ws.store.moveTask(b.task_id, group.group_id);
+    assert.equal(moved.group_id, group.group_id);
+    assert.equal(moved.task_id, b.task_id, '移动不改 ID');
+    assertSortedIndexes(ws.store, INBOX_ID);
+    assertSortedIndexes(ws.store, group.group_id);
+
+    const ordered = ws.store.moveTask(b.task_id, group.group_id, 0);
+    assert.equal(ordered.sort_index, 1);
+
+    const movedBack = ws.store.moveTask(b.task_id, INBOX_ID, 1);
+    assert.equal(movedBack.group_id, INBOX_ID);
+    assert.equal(movedBack.sort_index, 2);
+    assertSortedIndexes(ws.store, INBOX_ID);
+    assert.deepEqual(ws.store.validate(), []);
+  } finally { ws.dispose(); }
+});
+
+test('已软删除的任务不可移动', () => {
+  const ws = workspace();
+  try {
+    const group = ws.store.createGroup({ name: '项目' });
+    const task = ws.store.createTask({ title: 'A' });
+    ws.store.deleteTask(task.task_id);
+    assert.throws(() => ws.store.moveTask(task.task_id, group.group_id), (error) => error.code === 'TASK_DELETED');
+  } finally { ws.dispose(); }
+});
+
+// ---------------------------------------------------------------- 分组保护
+
+test('删除分组：非空拒绝，空组允许，收集箱禁删禁改名', () => {
+  const ws = workspace();
+  try {
+    const group = ws.store.createGroup({ name: '临时组' });
+    const task = ws.store.createTask({ title: '任务', group_id: group.group_id });
+    assert.throws(() => ws.store.deleteGroup(group.group_id), (error) => error.code === 'GROUP_NOT_EMPTY' && error.status === 409);
+
+    ws.store.deleteTask(task.task_id);
+    ws.store.deleteGroup(group.group_id);
+    assert.equal(ws.store.listGroups().length, 1);
+    assert.equal(ws.store.listTasks({ include_deleted: true }).length, 0, '组内软删任务随组清理');
+
+    assert.throws(() => ws.store.deleteGroup(INBOX_ID), (error) => error.code === 'INBOX_PROTECTED');
+    assert.throws(() => ws.store.updateGroup(INBOX_ID, { name: '改个名' }), (error) => error.code === 'INBOX_PROTECTED');
+    const renamed = ws.store.updateGroup(INBOX_ID, { note: '备注可以改' });
+    assert.equal(renamed.note, '备注可以改');
+    assert.deepEqual(ws.store.validate(), []);
+  } finally { ws.dispose(); }
+});
+
+// ---------------------------------------------------------------- 输入校验
+
+test('输入校验：空标题、未知字段、空串、ID 不存在', () => {
+  const ws = workspace();
+  try {
+    assert.throws(() => ws.store.createTask({ title: '   ' }), (error) => error.code === 'BAD_TITLE');
+    assert.throws(() => ws.store.createTask({ title: 'X', garbage: 1 }), (error) => error.code === 'UNKNOWN_FIELD');
+    const task = ws.store.createTask({ title: 'X' });
+    assert.throws(() => ws.store.updateTask(task.task_id, { color: 'red' }), (error) => error.code === 'UNKNOWN_FIELD');
+    assert.equal(ws.store.getTask('missing-id'), null);
+    assert.throws(() => ws.store.deleteTask('missing-id'), (error) => error.code === 'TASK_NOT_FOUND');
+    assert.throws(() => ws.store.createTask({ title: 'X', group_id: 'ghost' }), (error) => error.code === 'GROUP_NOT_FOUND');
+    const cleared = ws.store.updateTask(task.task_id, { note: '', due_at: null });
+    assert.equal(cleared.note, null);
+    assert.equal(cleared.due_at, null);
+  } finally { ws.dispose(); }
+});
+
+test('due_at 格式：只接受日期或日期+HH:mm，且日期必须真实存在', () => {
+  assert.equal(normalizeDueAt(null), null);
+  assert.equal(normalizeDueAt('2026-12-07'), '2026-12-07');
+  assert.equal(normalizeDueAt('2026-12-07T18:00'), '2026-12-07T18:00');
+  assert.throws(() => normalizeDueAt('2026-02-30'), (error) => error.code === 'BAD_DATE');
+  assert.throws(() => normalizeDueAt('2026-12-07T24:00'), (error) => error.code === 'BAD_DATE');
+  assert.throws(() => normalizeDueAt('2026-12-07T18:00:00'), (error) => error.code === 'BAD_DATE');
+  assert.throws(() => normalizeDueAt('2026/12/07'), (error) => error.code === 'BAD_DATE');
+  assert.throws(() => normalizeDueAt(''), (error) => error.code === 'BAD_DATE');
+});
+
+// ---------------------------------------------------------------- 持久化
+
+test('落盘与重载：数据一致，ID 与排序不变', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasklist-persist-'));
+  const file = path.join(dir, 'tasks.json');
+  let cursor = new Date(2026, 11, 4, 10, 0, 0).getTime();
+  const clock = () => { cursor += 1000; return new Date(cursor); };
+
+  const first = createStore({ file, clock, autosaveMs: 0 });
+  const group = first.createGroup({ name: '健身', note: '半年计划' });
+  const t1 = first.createTask({ title: '课1', group_id: group.group_id, due_at: '2026-12-07' });
+  first.createTask({ title: '课2', group_id: group.group_id });
+  first.setStatus(t1.task_id, 'done');
+  first.flush();
+  const before = first.snapshot();
+  first.close();
+
+  const second = createStore({ file, clock, autosaveMs: 0 });
+  try {
+    assert.deepEqual(second.snapshot(), before);
+    assert.deepEqual(second.validate(), []);
+    assert.deepEqual(second.warnings(), []);
+  } finally { second.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('损坏的 JSON：备份原文件、按空库启动并给出警告', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasklist-corrupt-'));
+  const file = path.join(dir, 'tasks.json');
+  fs.writeFileSync(file, '{"schema_version": 1, "groups": [', 'utf8');
+
+  const store = createStore({ file, autosaveMs: 0 });
+  try {
+    const warnings = store.warnings();
+    assert.equal(warnings[0].code, 'CORRUPT_FILE');
+    assert.equal(store.listGroups().length, 1);
+    assert.equal(store.listGroups()[0].group_id, INBOX_ID);
+    const backups = fs.readdirSync(dir).filter((name) => name.includes('.corrupt-'));
+    assert.equal(backups.length, 1, '损坏文件应被备份');
+  } finally { store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('手工污染的 JSON：加载时自动修复并留下警告，任务不丢', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasklist-pollute-'));
+  const file = path.join(dir, 'tasks.json');
+  fs.writeFileSync(file, JSON.stringify({
+    schema_version: 1,
+    groups: [
+      { group_id: '0', name: '收集箱', sort_index: 1, note: null },
+      { group_id: 'g-x', name: '  ', sort_index: 5, note: '' },
+    ],
+    tasks: [
+      { task_id: '1764813000000-aaa', title: '正常', group_id: '0', sort_index: 1, status: 'normal', suspend_reason: null, due_at: null, note: '', created_at: '2026-12-01T09:00:00', completed_at: null, deleted_at: null },
+      { task_id: '1764813000001-bbb', title: '', group_id: 'ghost', sort_index: 2, status: 'done', suspend_reason: null, due_at: '2026-13-01', note: null, created_at: '2026-12-01T09:01:00', completed_at: null, deleted_at: null },
+      { task_id: '1764813000002-ccc', title: '挂起无因', group_id: '0', sort_index: 2, status: 'suspended', suspend_reason: '  ', due_at: null, note: null, created_at: '2026-12-01T09:02:00', completed_at: null, deleted_at: null },
+    ],
+  }), 'utf8');
+
+  const store = createStore({ file, autosaveMs: 0 });
+  try {
+    const warnings = store.warnings();
+    assert.ok(warnings.length >= 4, `应给出多条修复警告，实际 ${warnings.map((w) => w.code).join(',')}`);
+    assert.equal(store.listTasks().length, 3, '任务不允许静默丢失');
+
+    const ghost = store.listTasks().find((t) => t.task_id === '1764813000001-bbb');
+    assert.equal(ghost.group_id, INBOX_ID, '悬浮任务归入收集箱');
+    assert.equal(ghost.title, '未命名任务');
+    assert.equal(ghost.due_at, null, '非法日期被清空');
+
+    const suspended = store.listTasks().find((t) => t.task_id === '1764813000002-ccc');
+    assert.equal(suspended.status, 'normal', '挂起无原因降级为 normal');
+
+    assert.deepEqual(store.validate().filter((issue) => issue.level === 'error'), [], '修复后的数据不应有 error 级问题');
+    store.listTasks({ group_id: INBOX_ID }).forEach((task, index) => {
+      assert.equal(task.sort_index, index + 1, '收集箱任务序号应为连续 1..n');
+    });
+  } finally { store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('数据文件版本高于程序：拒绝读取，不覆盖文件', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasklist-version-'));
+  const file = path.join(dir, 'tasks.json');
+  const content = JSON.stringify({ schema_version: 99, groups: [], tasks: [] });
+  fs.writeFileSync(file, content, 'utf8');
+  assert.throws(() => createStore({ file }), (error) => error.code === 'SCHEMA_TOO_NEW');
+  assert.equal(fs.readFileSync(file, 'utf8'), content, '拒绝读取时不得改写原文件');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------- HTTP 壳
+
+test('HTTP 接口：健康检查、创建、软删、409 保护', async () => {
+  const ws = workspace();
+  const server = createServer(ws.store);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}/api`;
+
+  try {
+    const health = await (await fetch(`${base}/health`)).json();
+    assert.equal(health.ok, true);
+    assert.equal(health.data.status, 'ok');
+
+    const created = await (await fetch(`${base}/tasks`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: '接口任务', due_at: '2026-12-07T18:00' }),
+    })).json();
+    assert.equal(created.ok, true);
+    assert.equal(created.data.title, '接口任务');
+
+    const state = await (await fetch(`${base}/state`)).json();
+    assert.equal(state.data.tasks.length, 1);
+
+    const deleted = await (await fetch(`${base}/tasks/${created.data.task_id}`, { method: 'DELETE' })).json();
+    assert.equal(deleted.ok, true);
+    assert.ok(deleted.data.deleted_at);
+
+    const group = await (await fetch(`${base}/groups`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: '临时' }),
+    })).json();
+    await fetch(`${base}/tasks`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: '占位', group_id: group.data.group_id }),
+    });
+    const blocked = await fetch(`${base}/groups/${group.data.group_id}`, { method: 'DELETE' });
+    assert.equal(blocked.status, 409);
+    const body = await blocked.json();
+    assert.equal(body.error.code, 'GROUP_NOT_EMPTY');
+
+    const inboxRename = await fetch(`${base}/groups/0`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: '改名' }),
+    });
+    assert.equal(inboxRename.status, 409);
+
+    const bad = await fetch(`${base}/tasks`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{oops',
+    });
+    assert.equal(bad.status, 400);
+    assert.equal((await bad.json()).error.code, 'BAD_JSON');
+  } finally {
+    server.close();
+    ws.dispose();
+  }
+});

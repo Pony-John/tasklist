@@ -1,0 +1,355 @@
+/**
+ * 装配层：把各层接起来，并持有「界面状态」。
+ *
+ * 这里做三件事：
+ *   1. 事件委托：整个页面只有一个 click 监听，靠 data-action 分发。
+ *   2. 流程编排：需要弹窗的动作（新建、编辑、挂起）在这里组织。
+ *   3. 界面状态：当前选中分组、主题。这些不属于后端事实，所以不放 store。
+ */
+
+import * as actions from './core/actions.js';
+import * as store from './core/store.js';
+import { groupById, orderedGroupIds, orderedTaskIds, sortedGroups } from './core/selectors.js';
+import { render } from './ui/view.js';
+import { askConfirm, askForm } from './ui/dialog.js';
+import { toast } from './ui/toast.js';
+import { enableDnd } from './ui/dnd.js';
+
+const THEMES = ['light', 'dark', 'contrast'];
+const THEME_KEY = 'tasklist.theme';
+
+const ui = {
+  activeGroupId: '0',
+  theme: loadTheme(),
+};
+
+// ---------------------------------------------------------------- 启动
+
+document.documentElement.dataset.theme = ui.theme;
+store.subscribe(draw);
+enableDnd({ onTaskDrop: handleTaskDrop, onGroupDrop: handleGroupDrop });
+document.addEventListener('click', onClick);
+
+draw();
+boot();
+
+// ---------------------------------------------------------------- 渲染与连接
+
+function draw() {
+  const state = store.getState();
+  if (state.groups.length > 0 && !groupById(state, ui.activeGroupId)) {
+    ui.activeGroupId = sortedGroups(state)[0].group_id;
+  }
+  render({ state, ui });
+}
+
+function setConn(state, text) {
+  const node = document.getElementById('conn');
+  if (!node) return;
+  node.dataset.state = state;
+  node.textContent = text;
+}
+
+async function boot() {
+  setConn('idle', '连接中…');
+  try {
+    await actions.refresh();
+    setConn('online', '已连接');
+  } catch (error) {
+    setConn('offline', '未连接');
+    toast(error.message ?? '连接失败', { type: 'error', timeout: 6000 });
+  }
+}
+
+/** 统一兜底：任何动作抛错都变成一条红提示，不让页面崩掉 */
+function guard(task) {
+  Promise.resolve()
+    .then(task)
+    .catch((error) => {
+      toast(error.message ?? '操作失败', { type: 'error', timeout: 5000 });
+    });
+}
+
+// ---------------------------------------------------------------- 事件分发
+
+function onClick(event) {
+  const trigger = event.target.closest('[data-action]');
+  if (!trigger) return;
+
+  const action = trigger.dataset.action;
+  const id = trigger.dataset.id ?? null;
+
+  switch (action) {
+    case 'select-group':
+      ui.activeGroupId = trigger.dataset.groupId;
+      draw();
+      return;
+
+    case 'theme':
+      cycleTheme();
+      return;
+
+    case 'refresh':
+      guard(async () => {
+        await actions.refresh();
+        setConn('online', '已连接');
+        toast('已刷新');
+      });
+      return;
+
+    case 'new-group':
+      guard(newGroupFlow);
+      return;
+
+    case 'edit-group':
+      guard(() => editGroupFlow(id));
+      return;
+
+    case 'delete-group':
+      guard(() => deleteGroupFlow(id));
+      return;
+
+    case 'new-task':
+      guard(() => newTaskFlow(trigger.dataset.groupId ?? ui.activeGroupId));
+      return;
+
+    case 'edit-task':
+      guard(() => editTaskFlow(id));
+      return;
+
+    case 'toggle-task':
+      guard(() => toggleTaskFlow(id));
+      return;
+
+    case 'suspend-task':
+      guard(() => suspendTaskFlow(id));
+      return;
+
+    case 'resume-task':
+      guard(async () => {
+        await actions.resumeTask(id);
+        toast('已恢复为待办');
+      });
+      return;
+
+    case 'delete-task':
+      guard(() => deleteTaskFlow(id));
+      return;
+
+    case 'restore-task':
+      guard(async () => {
+        await actions.restoreTask(id);
+        toast('已撤销删除');
+      });
+      return;
+
+    default:
+  }
+}
+
+// ---------------------------------------------------------------- 分组流程
+
+async function newGroupFlow() {
+  const values = await askForm({
+    title: '新建分组',
+    fields: [
+      { name: 'name', label: '分组名', required: true, placeholder: '例如：健身' },
+      { name: 'note', label: '备注', type: 'textarea', placeholder: '可不填，鼠标悬停分组时显示' },
+    ],
+    submitText: '创建',
+  });
+  if (!values) return;
+
+  await actions.createGroup(values.name, values.note || null);
+  toast('已创建分组');
+}
+
+async function editGroupFlow(id) {
+  const group = groupById(store.getState(), id);
+  if (!group) return;
+
+  const isInbox = group.group_id === '0';
+  const values = await askForm({
+    title: `分组设置「${group.name}」`,
+    description: isInbox ? '收集箱名称固定，只能改备注。' : '',
+    fields: [
+      {
+        name: 'name',
+        label: '分组名',
+        value: group.name,
+        required: !isInbox,
+        disabled: isInbox,
+      },
+      { name: 'note', label: '备注', type: 'textarea', value: group.note ?? '' },
+    ],
+  });
+  if (!values) return;
+
+  const patch = { note: values.note || null };
+  if (!isInbox) patch.name = values.name;
+
+  await actions.updateGroup(group.group_id, patch);
+  toast('已保存');
+}
+
+async function deleteGroupFlow(id) {
+  const group = groupById(store.getState(), id);
+  if (!group) return;
+
+  const confirmed = await askConfirm({
+    title: `删除分组「${group.name}」？`,
+    message: '组内还有未删除的任务时会被拒绝。已软删除的任务会随组一起清除，无法撤销。',
+    confirmText: '删除分组',
+    danger: true,
+  });
+  if (!confirmed) return;
+
+  await actions.deleteGroup(id);
+  toast('已删除分组');
+}
+
+// ---------------------------------------------------------------- 任务流程
+
+function composeDue(date, time) {
+  if (!date) return null;
+  return time ? `${date}T${time}` : date;
+}
+
+function groupOptions() {
+  return sortedGroups(store.getState()).map((group) => ({ value: group.group_id, label: group.name }));
+}
+
+async function newTaskFlow(groupId) {
+  const values = await askForm({
+    title: '新建任务',
+    fields: [
+      { name: 'title', label: '任务', required: true, placeholder: '一句话说清要做什么' },
+      { name: 'group_id', label: '分组', type: 'select', value: groupId, options: groupOptions() },
+      { name: 'date', label: '截止日期', type: 'date' },
+      { name: 'time', label: '截止时间', type: 'time' },
+      { name: 'note', label: '备注', type: 'textarea' },
+    ],
+    submitText: '创建',
+  });
+  if (!values) return;
+
+  await actions.createTask({
+    title: values.title,
+    group_id: values.group_id,
+    due_at: composeDue(values.date, values.time),
+    note: values.note || null,
+  });
+  toast('已创建任务');
+}
+
+async function editTaskFlow(id) {
+  const state = store.getState();
+  const task = state.tasks.find((item) => item.task_id === id);
+  if (!task) return;
+
+  const [datePart = '', timePart = ''] = (task.due_at ?? '').split('T');
+
+  const values = await askForm({
+    title: '编辑任务',
+    fields: [
+      { name: 'title', label: '任务', value: task.title, required: true },
+      { name: 'group_id', label: '分组', type: 'select', value: task.group_id, options: groupOptions() },
+      { name: 'date', label: '截止日期', type: 'date', value: datePart },
+      { name: 'time', label: '截止时间', type: 'time', value: timePart },
+      { name: 'note', label: '备注', type: 'textarea', value: task.note ?? '' },
+    ],
+  });
+  if (!values) return;
+
+  const patch = {
+    title: values.title,
+    due_at: composeDue(values.date, values.time),
+    note: values.note || null,
+  };
+  if (values.group_id !== task.group_id) patch.group_id = values.group_id;
+
+  await actions.updateTask(task.task_id, patch);
+  toast('已保存');
+}
+
+async function toggleTaskFlow(id) {
+  const task = store.getState().tasks.find((item) => item.task_id === id);
+  if (!task) return;
+  await actions.toggleDone(task);
+}
+
+async function suspendTaskFlow(id) {
+  const task = store.getState().tasks.find((item) => item.task_id === id);
+  if (!task) return;
+
+  const values = await askForm({
+    title: `挂起「${task.title}」`,
+    description: '挂起表示在等外部条件，不是你的责任。原因必填，会显示在任务行上。',
+    fields: [{ name: 'reason', label: '挂起原因', required: true, placeholder: '例如：等待盖章流程' }],
+    submitText: '挂起',
+  });
+  if (!values) return;
+
+  await actions.suspendTask(id, values.reason);
+  toast('已挂起');
+}
+
+async function deleteTaskFlow(id) {
+  await actions.removeTask(id);
+  toast('已删除，可撤销', {
+    actionLabel: '撤销',
+    timeout: 5000,
+    onAction: () => guard(() => actions.restoreTask(id)),
+  });
+}
+
+// ---------------------------------------------------------------- 拖拽落点
+
+function handleTaskDrop({ taskId, toGroupId, index }) {
+  guard(async () => {
+    const state = store.getState();
+    const task = state.tasks.find((item) => item.task_id === taskId);
+    if (!task) return;
+
+    // 先算出目标顺序，再判断是否真的变化，避免无意义的请求与重绘
+    const ids = orderedTaskIds(state, toGroupId).filter((id) => id !== taskId);
+    const at = Math.max(0, Math.min(index, ids.length));
+    ids.splice(at, 0, taskId);
+
+    if (task.group_id === toGroupId) {
+      const current = orderedTaskIds(state, toGroupId);
+      if (current.join('|') === ids.join('|')) return;
+      await actions.reorderTasks(toGroupId, ids);
+      return;
+    }
+
+    await actions.moveTask(taskId, toGroupId, at);
+  });
+}
+
+function handleGroupDrop({ groupId, index }) {
+  guard(async () => {
+    const state = store.getState();
+    const ids = orderedGroupIds(state).filter((id) => id !== groupId);
+    const at = Math.max(0, Math.min(index, ids.length));
+    ids.splice(at, 0, groupId);
+
+    if (orderedGroupIds(state).join('|') === ids.join('|')) return;
+    await actions.reorderGroups(ids);
+  });
+}
+
+// ---------------------------------------------------------------- 主题
+
+function loadTheme() {
+  const saved = localStorage.getItem(THEME_KEY);
+  return THEMES.includes(saved) ? saved : 'light';
+}
+
+function cycleTheme() {
+  const next = THEMES[(THEMES.indexOf(ui.theme) + 1) % THEMES.length];
+  ui.theme = next;
+  document.documentElement.dataset.theme = next;
+  localStorage.setItem(THEME_KEY, next);
+  toast(`主题：${next}`);
+}

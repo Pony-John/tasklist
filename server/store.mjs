@@ -1,0 +1,856 @@
+/**
+ * 极简任务清单 · 数据层（唯一事实来源）
+ *
+ * 对应文档：data-layer README v1（2026-12-04）
+ * 职责：内存状态 + 铁律校验 + 防抖原子落盘。不含任何 HTTP / 视图概念。
+ *
+ * 用法：
+ *   import { createStore } from './store.mjs';
+ *   const store = createStore({ file: './data/tasks.json' });
+ *   store.createTask({ title: '催办物业', due_at: '2026-12-07T18:00' });
+ *   store.flush();  // 防抖到点会自动落盘，退出前手动兜底
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomInt } from 'node:crypto';
+
+export const SCHEMA_VERSION = 1;
+export const INBOX_ID = '0';
+export const STATUSES = Object.freeze(['normal', 'suspended', 'done']);
+
+const SUFFIX_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789';
+const DUE_DATE = /^\d{4}-\d{2}-\d{2}$/;
+const DUE_DATETIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/;
+const STAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/;
+const ID_FORMAT = /^(?:0|\d{13}-[a-z0-9]{3,5})$/;
+
+export class StoreError extends Error {
+  constructor(code, message, status = 400) {
+    super(message);
+    this.name = 'StoreError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
+const pad2 = (n) => String(n).padStart(2, '0');
+
+/** 本地 ISO 时间（不带时区），精确到秒，如 2026-12-04T14:30:00 */
+export function localISO(date = new Date()) {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`
+    + `T${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
+}
+
+function randomSuffix(length = 4) {
+  let out = '';
+  for (let i = 0; i < length; i += 1) out += SUFFIX_ALPHABET[randomInt(0, SUFFIX_ALPHABET.length)];
+  return out;
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isStamp(value) {
+  return typeof value === 'string' && STAMP.test(value);
+}
+
+/** 写入路径：可选文本，"" / 空白 / undefined / null 一律归一为 null（铁律 5） */
+function optionalText(value, field) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') throw new StoreError('BAD_INPUT', `${field} 必须是字符串或 null`);
+  const trimmed = value.trim();
+  return trimmed === '' ? null : trimmed;
+}
+
+/** 读取修复路径：宽容版，不抛错 */
+function salvageText(value) {
+  if (value === undefined || value === null) return null;
+  const trimmed = String(value).trim();
+  return trimmed === '' ? null : trimmed;
+}
+
+/** 写入路径：必填文本 */
+function requiredText(value, field, code) {
+  if (typeof value !== 'string') throw new StoreError(code, `${field} 必须是字符串`);
+  const trimmed = value.trim();
+  if (trimmed === '') throw new StoreError(code, `${field} 不能为空`);
+  return trimmed;
+}
+
+/** due_at：null / YYYY-MM-DD / YYYY-MM-DDTHH:mm，其余一律拒绝 */
+export function normalizeDueAt(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') throw new StoreError('BAD_DATE', 'due_at 必须是 ISO 字符串或 null');
+  const trimmed = value.trim();
+  if (trimmed === '') throw new StoreError('BAD_DATE', 'due_at 不接受空字符串，无截止时间请用 null');
+
+  if (DUE_DATE.test(trimmed)) {
+    const [year, month, day] = trimmed.split('-').map(Number);
+    const probe = new Date(year, month - 1, day);
+    if (probe.getFullYear() !== year || probe.getMonth() !== month - 1 || probe.getDate() !== day) {
+      throw new StoreError('BAD_DATE', `due_at 不是有效日期：${trimmed}`);
+    }
+    return trimmed;
+  }
+
+  if (DUE_DATETIME.test(trimmed)) {
+    const [datePart, timePart] = trimmed.split('T');
+    normalizeDueAt(datePart);
+    const [hour, minute] = timePart.split(':').map(Number);
+    if (hour > 23 || minute > 59) throw new StoreError('BAD_DATE', `due_at 时间越界：${trimmed}`);
+    return trimmed;
+  }
+
+  throw new StoreError('BAD_DATE', `due_at 只接受 YYYY-MM-DD 或 YYYY-MM-DDTHH:mm，收到：${trimmed}`);
+}
+
+function requireReason(value) {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new StoreError('MISSING_REASON', 'status=suspended 必须提供非空的 suspend_reason');
+  }
+  return value.trim();
+}
+
+function inboxGroup(sortIndex) {
+  return { group_id: INBOX_ID, name: '收集箱', sort_index: sortIndex, note: null };
+}
+
+/**
+ * 创建数据层实例。构造时同步加载数据文件（不存在则初始化空库并落盘）。
+ */
+export function createStore(options = {}) {
+  if (!options || typeof options.file !== 'string' || options.file.trim() === '') {
+    throw new StoreError('NO_FILE', 'createStore 必须提供 file 路径', 500);
+  }
+
+  const filePath = path.resolve(options.file);
+  const autosaveMs = Number.isInteger(options.autosaveMs) && options.autosaveMs >= 0
+    ? options.autosaveMs
+    : 200;
+  const clock = typeof options.clock === 'function' ? options.clock : () => new Date();
+
+  const data = { schema_version: SCHEMA_VERSION, groups: [], tasks: [] };
+  const listeners = new Set();
+  const runtime = { loaded: false, dirty: false, timer: null, warnings: [], lastSaveAt: null };
+
+  // ---------------------------------------------------------------- 加载与修复
+
+  function load() {
+    runtime.warnings = [];
+    const existed = fs.existsSync(filePath);
+    let raw = null;
+
+    if (existed) {
+      const text = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+      if (text.trim() !== '') {
+        try {
+          raw = JSON.parse(text);
+        } catch {
+          const backup = `${filePath}.corrupt-${Date.now()}`;
+          try { fs.copyFileSync(filePath, backup); } catch { /* 备份失败不阻断启动 */ }
+          runtime.warnings.push({
+            level: 'error',
+            code: 'CORRUPT_FILE',
+            message: `数据文件无法解析，已备份为 ${path.basename(backup)}，本次按空库启动`,
+            ref: null,
+          });
+          raw = null;
+        }
+      }
+    }
+
+    const normalized = normalizeLoaded(raw, runtime.warnings);
+    data.schema_version = normalized.schema_version;
+    data.groups = normalized.groups;
+    data.tasks = normalized.tasks;
+    runtime.loaded = true;
+
+    // 首次运行 / 文件损坏后重建，立即落盘
+    if (!existed || raw === null) flush();
+    return { warnings: runtime.warnings.map((w) => ({ ...w })) };
+  }
+
+  /**
+   * 把磁盘上的任意形状数据整理成合法结构。
+   * 原则：结构性问题（缺字段、空串、序号重复）自动修复并记 warning；
+   *       语义性问题（标题空、状态非法）尽量降级到安全值并记 warning；
+   *       绝不静默丢弃任务（分组不存在就归入收集箱）。
+   */
+  function normalizeLoaded(raw, warnings) {
+    const note = (level, code, message, ref = null) => warnings.push({ level, code, message, ref });
+
+    if (raw === null || raw === undefined) {
+      return { schema_version: SCHEMA_VERSION, groups: [inboxGroup(1)], tasks: [] };
+    }
+    if (!isPlainObject(raw)) {
+      note('error', 'INVALID_ROOT', '数据根节点必须是对象，已按空库启动');
+      return { schema_version: SCHEMA_VERSION, groups: [inboxGroup(1)], tasks: [] };
+    }
+
+    const version = Number.isInteger(raw.schema_version) ? raw.schema_version : SCHEMA_VERSION;
+    if (version > SCHEMA_VERSION) {
+      throw new StoreError(
+        'SCHEMA_TOO_NEW',
+        `数据文件 schema_version=${version} 高于程序支持的 ${SCHEMA_VERSION}，拒绝读取以免损坏数据`,
+        500,
+      );
+    }
+    if (version < SCHEMA_VERSION) {
+      note('warn', 'SCHEMA_OLD', `数据文件为 v${version}，已按 v${SCHEMA_VERSION} 结构读取（当前无迁移规则）`);
+    }
+
+    // ---- 分组 ----
+    if (!Array.isArray(raw.groups)) note('warn', 'GROUPS_NOT_ARRAY', 'groups 不是数组，已按空分组处理');
+    const groups = [];
+    const groupIds = new Set();
+    for (const [index, item] of (Array.isArray(raw.groups) ? raw.groups : []).entries()) {
+      if (!isPlainObject(item)) {
+        note('warn', 'BAD_GROUP', `第 ${index + 1} 个分组不是对象，已跳过`, { index });
+        continue;
+      }
+      const id = typeof item.group_id === 'string' ? item.group_id.trim() : '';
+      if (!id) {
+        note('warn', 'BAD_GROUP_ID', `第 ${index + 1} 个分组缺少 group_id，已跳过`, { index });
+        continue;
+      }
+      if (groupIds.has(id)) {
+        note('warn', 'DUPLICATE_GROUP_ID', `分组 ID 重复：${id}，已跳过后者`, { group_id: id });
+        continue;
+      }
+      groupIds.add(id);
+
+      let name = typeof item.name === 'string' ? item.name.trim() : '';
+      if (!name) {
+        name = id === INBOX_ID ? '收集箱' : `未命名分组（${id}）`;
+        note('warn', 'EMPTY_GROUP_NAME', `分组 ${id} 名称为空，已使用占位名`, { group_id: id });
+      }
+      if (id === INBOX_ID && name !== '收集箱') {
+        note('warn', 'INBOX_RENAMED', '收集箱被改名，已恢复为「收集箱」', { group_id: id });
+        name = '收集箱';
+      }
+
+      groups.push({
+        group_id: id,
+        name,
+        sort_index: Number.isInteger(item.sort_index) ? item.sort_index : 0,
+        note: salvageText(item.note),
+      });
+    }
+
+    if (!groupIds.has(INBOX_ID)) {
+      groups.unshift(inboxGroup(0));
+      note('warn', 'INBOX_MISSING', '缺少收集箱分组，已自动补建');
+    }
+    groups.sort((a, b) => a.sort_index - b.sort_index || a.group_id.localeCompare(b.group_id));
+    groups.forEach((group, index) => { group.sort_index = index + 1; });
+
+    // ---- 任务 ----
+    if (!Array.isArray(raw.tasks)) note('warn', 'TASKS_NOT_ARRAY', 'tasks 不是数组，已按空任务处理');
+    const validGroups = new Set(groups.map((g) => g.group_id));
+    const tasks = [];
+    const taskIds = new Set();
+
+    for (const [index, item] of (Array.isArray(raw.tasks) ? raw.tasks : []).entries()) {
+      if (!isPlainObject(item)) {
+        note('warn', 'BAD_TASK', `第 ${index + 1} 个任务不是对象，已跳过`, { index });
+        continue;
+      }
+      const id = typeof item.task_id === 'string' ? item.task_id.trim() : '';
+      if (!id) {
+        note('warn', 'BAD_TASK_ID', `第 ${index + 1} 个任务缺少 task_id，已跳过`, { index });
+        continue;
+      }
+      if (taskIds.has(id)) {
+        note('warn', 'DUPLICATE_TASK_ID', `任务 ID 重复：${id}，已跳过后者`, { task_id: id });
+        continue;
+      }
+      taskIds.add(id);
+
+      let title = typeof item.title === 'string' ? item.title.trim() : '';
+      if (!title) {
+        title = '未命名任务';
+        note('warn', 'EMPTY_TITLE', `任务 ${id} 标题为空，已使用占位标题`, { task_id: id });
+      }
+
+      let groupId = typeof item.group_id === 'string' ? item.group_id.trim() : '';
+      if (!validGroups.has(groupId)) {
+        note('warn', 'ORPHAN_TASK', `任务 ${id} 的分组「${groupId || '(空)'}」不存在，已归入收集箱`, { task_id: id });
+        groupId = INBOX_ID;
+      }
+
+      let status = STATUSES.includes(item.status) ? item.status : 'normal';
+      if (status !== item.status) {
+        note('warn', 'BAD_STATUS', `任务 ${id} 状态 ${JSON.stringify(item.status)} 非法，已归为 normal`, { task_id: id });
+      }
+
+      let completedAt = isStamp(item.completed_at) ? item.completed_at : null;
+      let suspendReason = salvageText(item.suspend_reason);
+      let deletedAt = isStamp(item.deleted_at) ? item.deleted_at : null;
+      if (item.deleted_at !== null && item.deleted_at !== undefined && deletedAt === null) {
+        note('warn', 'BAD_STAMP', `任务 ${id} 的 deleted_at 非法，已置为 null`, { task_id: id });
+      }
+
+      let dueAt = null;
+      if (item.due_at !== null && item.due_at !== undefined) {
+        try {
+          dueAt = normalizeDueAt(item.due_at);
+        } catch {
+          note('warn', 'BAD_DATE', `任务 ${id} 的 due_at 非法（${String(item.due_at)}），已置为 null`, { task_id: id });
+        }
+      }
+
+      let createdAt = isStamp(item.created_at) ? item.created_at : localISO(clock());
+      if (!isStamp(item.created_at)) {
+        note('warn', 'BAD_STAMP', `任务 ${id} 的 created_at 缺失或非法，已用当前时间补齐`, { task_id: id });
+      }
+
+      // 铁律 3：状态与附属字段同步
+      if (status === 'done') {
+        if (!completedAt) {
+          completedAt = createdAt;
+          note('warn', 'STATUS_MISMATCH', `任务 ${id} 已完成但缺少 completed_at，已补齐`, { task_id: id });
+        }
+        suspendReason = null;
+      } else {
+        if (completedAt) note('warn', 'STATUS_MISMATCH', `任务 ${id} 非完成态却带 completed_at，已清空`, { task_id: id });
+        completedAt = null;
+        if (status === 'suspended') {
+          if (!suspendReason) {
+            status = 'normal';
+            note('warn', 'MISSING_REASON', `任务 ${id} 挂起但无原因，已恢复为 normal`, { task_id: id });
+          }
+        } else {
+          suspendReason = null;
+        }
+      }
+
+      tasks.push({
+        task_id: id,
+        title,
+        group_id: groupId,
+        sort_index: Number.isInteger(item.sort_index) ? item.sort_index : 0,
+        status,
+        suspend_reason: suspendReason,
+        due_at: dueAt,
+        note: salvageText(item.note),
+        created_at: createdAt,
+        completed_at: completedAt,
+        deleted_at: deletedAt,
+      });
+    }
+
+    // 组内序号：全部合法且唯一则原样保留（保证软删占位不动、撤销回原位）；
+    // 否则按当前顺序重排（活任务 1..k，已软删顺延 k+1..）。
+    const buckets = new Map(groups.map((g) => [g.group_id, []]));
+    for (const task of tasks) buckets.get(task.group_id).push(task);
+    for (const bucket of buckets.values()) {
+      const seen = new Set();
+      let clean = true;
+      for (const task of bucket) {
+        if (!Number.isInteger(task.sort_index) || task.sort_index <= 0 || seen.has(task.sort_index)) {
+          clean = false;
+          break;
+        }
+        seen.add(task.sort_index);
+      }
+      if (clean) {
+        bucket.sort((a, b) => a.sort_index - b.sort_index);
+        continue;
+      }
+      bucket.sort((a, b) => (a.sort_index || 0) - (b.sort_index || 0) || a.task_id.localeCompare(b.task_id));
+      const live = bucket.filter((t) => !t.deleted_at);
+      const dead = bucket.filter((t) => t.deleted_at);
+      let cursor = 1;
+      for (const task of live) task.sort_index = cursor++;
+      for (const task of dead) task.sort_index = cursor++;
+      note('warn', 'SORT_REPAIRED', '检测到任务序号重复或非法，已按当前顺序重新编号');
+    }
+
+    return { schema_version: version > SCHEMA_VERSION ? SCHEMA_VERSION : SCHEMA_VERSION, groups, tasks };
+  }
+
+  // ---------------------------------------------------------------- 持久化
+
+  function flush() {
+    if (runtime.timer) {
+      clearTimeout(runtime.timer);
+      runtime.timer = null;
+    }
+    const payload = `${JSON.stringify({
+      schema_version: data.schema_version,
+      groups: data.groups,
+      tasks: data.tasks,
+    }, null, 2)}\n`;
+
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmp = `${filePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, payload, 'utf8');
+    try {
+      fs.renameSync(tmp, filePath);
+    } catch {
+      // Windows 偶发 EPERM / 文件被占用：退化为直接覆盖
+      fs.writeFileSync(filePath, payload, 'utf8');
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    }
+    runtime.dirty = false;
+    runtime.lastSaveAt = new Date().toISOString();
+  }
+
+  function touch(kind) {
+    runtime.dirty = true;
+    if (autosaveMs === 0) {
+      flush();
+    } else {
+      if (runtime.timer) clearTimeout(runtime.timer);
+      runtime.timer = setTimeout(() => {
+        runtime.timer = null;
+        flush();
+      }, autosaveMs);
+    }
+    const snap = snapshot();
+    for (const listener of listeners) {
+      try { listener(snap, { kind }); } catch { /* 订阅方异常不污染数据 */ }
+    }
+  }
+
+  // ---------------------------------------------------------------- 内部工具
+
+  function ensureLoaded() {
+    if (!runtime.loaded) throw new StoreError('NOT_LOADED', '数据层尚未加载', 500);
+  }
+
+  function requireGroup(id) {
+    const group = data.groups.find((g) => g.group_id === id);
+    if (!group) throw new StoreError('GROUP_NOT_FOUND', `分组不存在：${String(id)}`, 404);
+    return group;
+  }
+
+  function requireTask(id) {
+    const task = data.tasks.find((t) => t.task_id === id);
+    if (!task) throw new StoreError('TASK_NOT_FOUND', `任务不存在：${String(id)}`, 404);
+    return task;
+  }
+
+  function nextId(millisecond) {
+    const taken = new Set([...data.groups.map((g) => g.group_id), ...data.tasks.map((t) => t.task_id)]);
+    for (let attempt = 0; attempt < 32; attempt += 1) {
+      const candidate = `${millisecond}-${randomSuffix(4)}`;
+      if (!taken.has(candidate)) return candidate;
+    }
+    throw new StoreError('ID_COLLISION', '同一毫秒内连续生成 ID 碰撞，请重试', 500);
+  }
+
+  function normalizeGroupSort() {
+    data.groups.sort((a, b) => a.sort_index - b.sort_index || a.group_id.localeCompare(b.group_id));
+    data.groups.forEach((group, index) => { group.sort_index = index + 1; });
+  }
+
+  /**
+   * 重写某个组的 sort_index：活任务 1..k（按给定顺序），已软删顺延 k+1..
+   * orderedLiveIds 为 null 时按现有 sort_index 保序。
+   */
+  function resequenceGroup(groupId, orderedLiveIds = null) {
+    const bucket = data.tasks.filter((t) => t.group_id === groupId);
+    const live = bucket.filter((t) => !t.deleted_at);
+    const dead = bucket.filter((t) => t.deleted_at).sort((a, b) => a.sort_index - b.sort_index);
+
+    let ordered;
+    if (orderedLiveIds) {
+      if (!Array.isArray(orderedLiveIds)) throw new StoreError('BAD_ORDER', '顺序列表必须是数组');
+      if (orderedLiveIds.length !== live.length) {
+        throw new StoreError('BAD_ORDER', `顺序列表必须覆盖该组全部 ${live.length} 个未删除任务`);
+      }
+      const byId = new Map(live.map((t) => [t.task_id, t]));
+      ordered = orderedLiveIds.map((id) => {
+        const task = byId.get(id);
+        if (!task) throw new StoreError('BAD_ORDER', `顺序列表包含不属于该组的任务：${String(id)}`);
+        byId.delete(id);
+        return task;
+      });
+    } else {
+      ordered = live.slice().sort((a, b) => a.sort_index - b.sort_index);
+    }
+
+    let cursor = 1;
+    for (const task of ordered) task.sort_index = cursor++;
+    for (const task of dead) task.sort_index = cursor++;
+  }
+
+  function applyStatus(task, status, reason) {
+    if (!STATUSES.includes(status)) {
+      throw new StoreError('BAD_STATUS', `status 只允许 ${STATUSES.join(' / ')}，收到：${String(status)}`);
+    }
+    if (status === task.status) {
+      if (status === 'suspended' && reason !== undefined) {
+        task.suspend_reason = requireReason(reason);
+      }
+      return;
+    }
+    if (status === 'done') {
+      task.status = 'done';
+      task.completed_at = localISO(clock());
+      task.suspend_reason = null;
+      return;
+    }
+    if (status === 'suspended') {
+      task.suspend_reason = requireReason(reason ?? task.suspend_reason);
+      task.status = 'suspended';
+      task.completed_at = null;
+      return;
+    }
+    task.status = 'normal';
+    task.suspend_reason = null;
+    task.completed_at = null;
+  }
+
+  function relocateTask(task, toGroupId, index) {
+    if (task.deleted_at) {
+      throw new StoreError('TASK_DELETED', '已软删除的任务不可移动，请先撤销删除', 409);
+    }
+    requireGroup(toGroupId);
+    const fromId = task.group_id;
+
+    if (fromId !== toGroupId) task.group_id = toGroupId;
+
+    const live = data.tasks.filter((t) => t.group_id === toGroupId && !t.deleted_at);
+    const rest = live.filter((t) => t.task_id !== task.task_id);
+
+    if (index === undefined || index === null) {
+      resequenceGroup(toGroupId, [...rest.map((t) => t.task_id), task.task_id]);
+    } else {
+      if (!Number.isInteger(index) || index < 0 || index > rest.length) {
+        throw new StoreError('BAD_INDEX', `index 必须是 0..${rest.length} 的整数`);
+      }
+      const ordered = [
+        ...rest.slice(0, index).map((t) => t.task_id),
+        task.task_id,
+        ...rest.slice(index).map((t) => t.task_id),
+      ];
+      resequenceGroup(toGroupId, ordered);
+    }
+
+    if (fromId !== toGroupId) resequenceGroup(fromId, null);
+  }
+
+  // ---------------------------------------------------------------- 对外 API
+
+  function snapshot() {
+    return {
+      schema_version: data.schema_version,
+      groups: data.groups.map((g) => ({ ...g })),
+      tasks: data.tasks.map((t) => ({ ...t })),
+    };
+  }
+
+  function listGroups() {
+    ensureLoaded();
+    return data.groups.slice()
+      .sort((a, b) => a.sort_index - b.sort_index)
+      .map((g) => ({ ...g }));
+  }
+
+  function getGroup(id) {
+    ensureLoaded();
+    const group = data.groups.find((g) => g.group_id === id);
+    return group ? { ...group } : null;
+  }
+
+  function createGroup(input = {}) {
+    ensureLoaded();
+    if (!isPlainObject(input)) throw new StoreError('BAD_INPUT', '新建分组的参数必须是对象');
+    for (const key of Object.keys(input)) {
+      if (!['name', 'note'].includes(key)) throw new StoreError('UNKNOWN_FIELD', `分组不支持字段：${key}`);
+    }
+    const name = requiredText(input.name, 'name', 'BAD_NAME');
+    const note = optionalText(input.note, 'note');
+    const now = clock();
+    const maxSort = data.groups.reduce((max, g) => Math.max(max, g.sort_index), 0);
+    const group = { group_id: nextId(now.getTime()), name, sort_index: maxSort + 1, note };
+    data.groups.push(group);
+    normalizeGroupSort();
+    touch('group:create');
+    return { ...group };
+  }
+
+  function updateGroup(id, patch = {}) {
+    ensureLoaded();
+    const group = requireGroup(id);
+    if (!isPlainObject(patch)) throw new StoreError('BAD_INPUT', 'patch 必须是对象');
+    for (const key of Object.keys(patch)) {
+      if (!['name', 'note'].includes(key)) throw new StoreError('UNKNOWN_FIELD', `分组不支持字段：${key}`);
+    }
+    if ('name' in patch) {
+      if (group.group_id === INBOX_ID) throw new StoreError('INBOX_PROTECTED', '收集箱不可改名', 409);
+      group.name = requiredText(patch.name, 'name', 'BAD_NAME');
+    }
+    if ('note' in patch) group.note = optionalText(patch.note, 'note');
+    touch('group:update');
+    return { ...group };
+  }
+
+  function deleteGroup(id) {
+    ensureLoaded();
+    if (id === INBOX_ID) throw new StoreError('INBOX_PROTECTED', '收集箱不可删除', 409);
+    requireGroup(id);
+    const alive = data.tasks.filter((t) => t.group_id === id && !t.deleted_at);
+    if (alive.length > 0) {
+      throw new StoreError('GROUP_NOT_EMPTY', `组内还有 ${alive.length} 个未删除任务，请先移走或删除`, 409);
+    }
+    // 组内仅剩已软删除任务：随组一并清理，避免 group_id 悬空
+    data.tasks = data.tasks.filter((t) => t.group_id !== id);
+    data.groups = data.groups.filter((g) => g.group_id !== id);
+    normalizeGroupSort();
+    touch('group:delete');
+    return { removed: id };
+  }
+
+  function reorderGroups(ids) {
+    ensureLoaded();
+    if (!Array.isArray(ids)) throw new StoreError('BAD_ORDER', 'ids 必须是数组');
+    const current = data.groups.map((g) => g.group_id);
+    if (ids.length !== current.length) {
+      throw new StoreError('BAD_ORDER', `分组顺序必须包含全部 ${current.length} 个分组`);
+    }
+    const valid = new Set(current);
+    const seen = new Set();
+    for (const id of ids) {
+      if (!valid.has(id)) throw new StoreError('BAD_ORDER', `未知分组 ID：${String(id)}`);
+      if (seen.has(id)) throw new StoreError('BAD_ORDER', `分组 ID 重复：${String(id)}`);
+      seen.add(id);
+    }
+    const rank = new Map(ids.map((id, index) => [id, index]));
+    for (const group of data.groups) group.sort_index = rank.get(group.group_id) + 1;
+    data.groups.sort((a, b) => a.sort_index - b.sort_index);
+    touch('group:reorder');
+    return listGroups();
+  }
+
+  function listTasks(options = {}) {
+    ensureLoaded();
+    const groupId = options.group_id ?? options.groupId ?? null;
+    const includeDeleted = options.include_deleted ?? options.includeDeleted ?? false;
+    let rows = data.tasks;
+    if (groupId !== null && groupId !== undefined) rows = rows.filter((t) => t.group_id === groupId);
+    if (!includeDeleted) rows = rows.filter((t) => t.deleted_at === null);
+    return rows.slice()
+      .sort((a, b) => a.sort_index - b.sort_index)
+      .map((t) => ({ ...t }));
+  }
+
+  function getTask(id) {
+    ensureLoaded();
+    const task = data.tasks.find((t) => t.task_id === id);
+    return task ? { ...task } : null;
+  }
+
+  function createTask(input = {}) {
+    ensureLoaded();
+    if (!isPlainObject(input)) throw new StoreError('BAD_INPUT', '新建任务的参数必须是对象');
+    for (const key of Object.keys(input)) {
+      if (!['title', 'group_id', 'due_at', 'note'].includes(key)) {
+        throw new StoreError('UNKNOWN_FIELD', `任务不支持字段：${key}`);
+      }
+    }
+    const groupId = input.group_id ?? INBOX_ID;
+    requireGroup(groupId);
+    const title = requiredText(input.title, 'title', 'BAD_TITLE');
+    const dueAt = normalizeDueAt(input.due_at ?? null);
+    const note = optionalText(input.note, 'note');
+    const now = clock();
+    const maxSort = data.tasks
+      .filter((t) => t.group_id === groupId)
+      .reduce((max, t) => Math.max(max, t.sort_index), 0);
+
+    const task = {
+      task_id: nextId(now.getTime()),
+      title,
+      group_id: groupId,
+      sort_index: maxSort + 1,
+      status: 'normal',
+      suspend_reason: null,
+      due_at: dueAt,
+      note,
+      created_at: localISO(now),
+      completed_at: null,
+      deleted_at: null,
+    };
+    data.tasks.push(task);
+    touch('task:create');
+    return { ...task };
+  }
+
+  function updateTask(id, patch = {}) {
+    ensureLoaded();
+    const task = requireTask(id);
+    if (!isPlainObject(patch)) throw new StoreError('BAD_INPUT', 'patch 必须是对象');
+    for (const key of Object.keys(patch)) {
+      if (!['title', 'group_id', 'index', 'due_at', 'note', 'status', 'suspend_reason'].includes(key)) {
+        throw new StoreError('UNKNOWN_FIELD', `任务不支持字段：${key}`);
+      }
+    }
+
+    if ('title' in patch) task.title = requiredText(patch.title, 'title', 'BAD_TITLE');
+    if ('due_at' in patch) task.due_at = normalizeDueAt(patch.due_at);
+    if ('note' in patch) task.note = optionalText(patch.note, 'note');
+    if ('status' in patch || 'suspend_reason' in patch) {
+      const status = 'status' in patch ? patch.status : task.status;
+      applyStatus(task, status, 'suspend_reason' in patch ? patch.suspend_reason : undefined);
+    }
+    if ('group_id' in patch || 'index' in patch) {
+      const targetId = 'group_id' in patch ? patch.group_id : task.group_id;
+      relocateTask(task, targetId, patch.index);
+    }
+
+    touch('task:update');
+    return { ...task };
+  }
+
+  function setStatus(id, status, reason) {
+    ensureLoaded();
+    const task = requireTask(id);
+    applyStatus(task, status, reason);
+    touch('task:status');
+    return { ...task };
+  }
+
+  function suspendTask(id, reason) {
+    return setStatus(id, 'suspended', reason);
+  }
+
+  function resumeTask(id) {
+    return setStatus(id, 'normal');
+  }
+
+  function deleteTask(id) {
+    ensureLoaded();
+    const task = requireTask(id);
+    if (!task.deleted_at) {
+      task.deleted_at = localISO(clock());
+      touch('task:delete');
+    }
+    return { ...task };
+  }
+
+  function restoreTask(id) {
+    ensureLoaded();
+    const task = requireTask(id);
+    if (task.deleted_at) {
+      task.deleted_at = null;
+      touch('task:restore');
+    }
+    return { ...task };
+  }
+
+  function moveTask(id, toGroupId, index) {
+    ensureLoaded();
+    const task = requireTask(id);
+    relocateTask(task, toGroupId, index);
+    touch('task:move');
+    return { ...task };
+  }
+
+  function reorderTasks(groupId, ids) {
+    ensureLoaded();
+    requireGroup(groupId);
+    resequenceGroup(groupId, ids);
+    touch('task:reorder');
+    return listTasks({ group_id: groupId });
+  }
+
+  /** 全量体检：返回问题列表（空数组 = 干净）。只读，不改数据。 */
+  function validate() {
+    ensureLoaded();
+    const issues = [];
+    const push = (level, code, message, ref = null) => issues.push({ level, code, message, ref });
+
+    const groupIds = new Set();
+    data.groups.forEach((group, index) => {
+      if (!ID_FORMAT.test(group.group_id)) push('warn', 'BAD_ID', `分组 ID 格式可疑：${group.group_id}`, { group_id: group.group_id });
+      if (groupIds.has(group.group_id)) push('error', 'DUPLICATE_GROUP_ID', `分组 ID 重复：${group.group_id}`, { group_id: group.group_id });
+      groupIds.add(group.group_id);
+      if (group.sort_index !== index + 1) push('error', 'GROUP_SORT', `分组 ${group.group_id} 的 sort_index=${group.sort_index}，应为 ${index + 1}`, { group_id: group.group_id });
+      if (!group.name) push('error', 'EMPTY_GROUP_NAME', `分组 ${group.group_id} 名称为空`, { group_id: group.group_id });
+    });
+    if (!groupIds.has(INBOX_ID)) push('error', 'INBOX_MISSING', '缺少收集箱分组');
+    const inbox = data.groups.find((g) => g.group_id === INBOX_ID);
+    if (inbox && inbox.name !== '收集箱') push('error', 'INBOX_RENAMED', '收集箱名称被修改', { group_id: INBOX_ID });
+
+    const taskIds = new Set();
+    const sortSeen = new Map();
+    for (const task of data.tasks) {
+      if (taskIds.has(task.task_id)) push('error', 'DUPLICATE_TASK_ID', `任务 ID 重复：${task.task_id}`, { task_id: task.task_id });
+      taskIds.add(task.task_id);
+      if (!ID_FORMAT.test(task.task_id)) push('warn', 'BAD_ID', `任务 ID 格式可疑：${task.task_id}`, { task_id: task.task_id });
+      if (!groupIds.has(task.group_id)) push('error', 'ORPHAN_TASK', `任务 ${task.task_id} 指向不存在的分组 ${task.group_id}`, { task_id: task.task_id });
+      if (!task.title) push('error', 'EMPTY_TITLE', `任务 ${task.task_id} 标题为空`, { task_id: task.task_id });
+      if (!STATUSES.includes(task.status)) push('error', 'BAD_STATUS', `任务 ${task.task_id} 状态非法：${String(task.status)}`, { task_id: task.task_id });
+
+      const key = `${task.group_id}#${task.sort_index}`;
+      if (sortSeen.has(key)) push('error', 'TASK_SORT', `同一组内序号重复：${key}`, { task_id: task.task_id });
+      sortSeen.set(key, task.task_id);
+
+      if (task.status === 'done' && !task.completed_at) push('error', 'STATUS_MISMATCH', `任务 ${task.task_id} 已完成但无 completed_at`, { task_id: task.task_id });
+      if (task.status !== 'done' && task.completed_at) push('error', 'STATUS_MISMATCH', `任务 ${task.task_id} 非完成态却带 completed_at`, { task_id: task.task_id });
+      if (task.status === 'suspended' && !task.suspend_reason) push('error', 'MISSING_REASON', `任务 ${task.task_id} 挂起但无原因`, { task_id: task.task_id });
+      if (task.status !== 'suspended' && task.suspend_reason) push('error', 'MISSING_REASON', `任务 ${task.task_id} 非挂起态却带 suspend_reason`, { task_id: task.task_id });
+
+      if (task.due_at !== null) {
+        try { normalizeDueAt(task.due_at); } catch { push('error', 'BAD_DATE', `任务 ${task.task_id} 的 due_at 非法：${task.due_at}`, { task_id: task.task_id }); }
+      }
+      for (const field of ['note', 'suspend_reason']) {
+        if (task[field] !== null && typeof task[field] !== 'string') push('error', 'BAD_INPUT', `任务 ${task.task_id} 的 ${field} 不是字符串或 null`, { task_id: task.task_id });
+      }
+    }
+
+    return issues;
+  }
+
+  function close() {
+    if (runtime.timer) { clearTimeout(runtime.timer); runtime.timer = null; }
+    flush();
+    listeners.clear();
+  }
+
+  const store = {
+    file: filePath,
+    load: () => load(),
+    snapshot,
+    flush,
+    close,
+    warnings: () => runtime.warnings.map((w) => ({ ...w })),
+    stats: () => ({
+      groups: data.groups.length,
+      tasks: data.tasks.length,
+      alive: data.tasks.filter((t) => !t.deleted_at).length,
+      dirty: runtime.dirty,
+      lastSaveAt: runtime.lastSaveAt,
+    }),
+    onChange: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+
+    listGroups,
+    getGroup,
+    createGroup,
+    updateGroup,
+    deleteGroup,
+    reorderGroups,
+
+    listTasks,
+    getTask,
+    createTask,
+    updateTask,
+    setStatus,
+    suspendTask,
+    resumeTask,
+    deleteTask,
+    restoreTask,
+    moveTask,
+    reorderTasks,
+
+    validate,
+  };
+
+  load();
+  return store;
+}

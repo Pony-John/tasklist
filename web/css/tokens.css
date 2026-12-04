@@ -1,0 +1,118 @@
+/* ============================================================
+   设计令牌（Design Tokens）
+   ------------------------------------------------------------
+   这个文件是外观的唯一源头。想换配色、字号、间距、圆角、阴影：
+   只改这里，或新增一个 [data-theme="xxx"] 块，别去碰组件样式。
+   组件样式里不允许出现具体颜色值，只允许 var(--xxx)。
+   ============================================================ */
+
+:root {
+  color-scheme: light;
+
+  /* 字体 */
+  --font-sans: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+  --font-mono: ui-monospace, "Cascadia Code", Consolas, monospace;
+
+  /* 字号 */
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-md: 14px;
+  --text-lg: 17px;
+  --text-xl: 20px;
+
+  /* 间距（4 的倍数，改一处全站跟着变） */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+
+  /* 尺寸 */
+  --topbar-h: 48px;
+  --sidebar-w: 248px;
+  --radius-1: 4px;
+  --radius-2: 6px;
+  --radius-pill: 999px;
+
+  /* 颜色：语义命名，不写 "red/blue" 这种实现名 */
+  --bg: #ffffff;
+  --bg-subtle: #f6f7f9;
+  --bg-hover: #eceef1;
+  --bg-active: #e4e7eb;
+
+  --fg: #1d2125;
+  --fg-muted: #5f6673;
+  --fg-faint: #9aa1ab;
+  --fg-inverse: #ffffff;
+
+  --line: #e2e5ea;
+  --line-strong: #cbd0d8;
+
+  --accent: #2f6feb;
+  --accent-fg: #ffffff;
+  --accent-soft: #e8f0fe;
+
+  --warn: #9a5b00;
+  --warn-soft: #fff3dd;
+  --warn-line: #f0d9a8;
+
+  --danger: #b42318;
+  --danger-soft: #fdecea;
+
+  --shadow-1: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --shadow-2: 0 8px 24px rgba(15, 23, 42, 0.12);
+
+  /* 已完成任务的弱化程度：改成 1 就不弱化 */
+  --done-opacity: 0.52;
+
+  /* 列表密度：紧凑时用 --space-1 */
+  --row-pad-y: var(--space-2);
+}
+
+/* 暗色主题：只覆盖颜色，间距字号不动 */
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #16181c;
+  --bg-subtle: #1c1f24;
+  --bg-hover: #23272e;
+  --bg-active: #2b3038;
+
+  --fg: #e8eaed;
+  --fg-muted: #a2a9b4;
+  --fg-faint: #6f7783;
+  --fg-inverse: #16181c;
+
+  --line: #2c313a;
+  --line-strong: #3b414c;
+
+  --accent: #6c9bff;
+  --accent-fg: #0f1217;
+  --accent-soft: #1e2a44;
+
+  --warn: #e0a44a;
+  --warn-soft: #33270f;
+  --warn-line: #4a3a17;
+
+  --danger: #ff7b6b;
+  --danger-soft: #3a1c1a;
+
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-2: 0 8px 24px rgba(0, 0, 0, 0.5);
+}
+
+/* 高对比（可选示范：同一套结构，换一组令牌即可） */
+[data-theme="contrast"] {
+  --bg: #ffffff;
+  --bg-subtle: #ffffff;
+  --bg-hover: #f0f0f0;
+  --fg: #000000;
+  --fg-muted: #333333;
+  --fg-faint: #555555;
+  --line: #000000;
+  --line-strong: #000000;
+  --accent: #0000cc;
+  --accent-soft: #e6e6ff;
+  --done-opacity: 0.75;
+}

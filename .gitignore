@@ -1,0 +1,11 @@
+# 依赖（本项目零依赖，预留）
+node_modules/
+
+# 运行时数据：不纳入版本控制（每个人自己生成/种子）
+data/*.json
+!data/.gitkeep
+
+# 临时与损坏备份
+.tmp/
+*.tmp
+*.corrupt-*

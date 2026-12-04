@@ -1,0 +1,138 @@
+/**
+ * 弹窗原语：一个通用表单弹窗 + 一个确认弹窗。
+ *
+ * 上层只描述「要收哪些字段」，不关心 DOM 长什么样。
+ * 以后想换成侧滑抽屉、内联编辑、甚至第三方组件库，都只需要重写这个文件。
+ */
+
+import { el } from './dom.js';
+
+function host() {
+  return document.getElementById('dialog');
+}
+
+function buildField(field) {
+  const id = `field-${field.name}`;
+  let control;
+
+  if (field.type === 'textarea') {
+    control = el('textarea', { id, name: field.name, class: 'input', rows: field.rows ?? 3 });
+  } else if (field.type === 'select') {
+    control = el(
+      'select',
+      { id, name: field.name, class: 'input' },
+      (field.options ?? []).map((option) => el('option', { value: option.value, text: option.label })),
+    );
+  } else {
+    control = el('input', { id, name: field.name, class: 'input', type: field.type ?? 'text' });
+  }
+
+  if (field.value !== undefined && field.value !== null) control.value = String(field.value);
+  if (field.placeholder) control.placeholder = field.placeholder;
+  if (field.required) control.required = true;
+  if (field.disabled) control.disabled = true;
+
+  return el('label', { class: 'field' }, [
+    el('span', { class: 'field__label', text: field.label + (field.required ? '（必填）' : '') }),
+    control,
+  ]);
+}
+
+/**
+ * @param {{title:string, description?:string, fields:Array<object>, submitText?:string}} options
+ * @returns {Promise<Record<string,string>|null>} 取消或 ESC 返回 null
+ */
+export function askForm({ title, description = '', fields = [], submitText = '保存' }) {
+  const dialog = host();
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let onCancel = null;
+
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (onCancel) dialog.removeEventListener('cancel', onCancel);
+      if (dialog.open) dialog.close();
+      resolve(value);
+    };
+
+    onCancel = () => finish(null);
+
+    dialog.replaceChildren();
+
+    const cancel = el('button', { type: 'button', class: 'btn btn--quiet', text: '取消' });
+    const submit = el('button', { type: 'submit', class: 'btn btn--primary', text: submitText });
+    const actions = el('div', { class: 'dialog__actions' }, [cancel, submit]);
+    const fieldsWrap = el('div', { class: 'dialog__fields' }, fields.map(buildField));
+
+    const form = el('form', { class: 'dialog__form' }, [
+      el('h3', { class: 'dialog__title', text: title }),
+      description ? el('p', { class: 'dialog__desc', text: description }) : null,
+      fieldsWrap,
+      actions,
+    ]);
+
+    cancel.addEventListener('click', () => finish(null));
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      if (!form.reportValidity()) return;
+      const formData = new FormData(form);
+      const values = {};
+      for (const field of fields) values[field.name] = String(formData.get(field.name) ?? '').trim();
+      finish(values);
+    });
+
+    dialog.addEventListener('cancel', onCancel);
+    dialog.append(form);
+    if (dialog.open) dialog.close();
+    dialog.showModal();
+
+    const first = form.querySelector('input, textarea, select');
+    first?.focus();
+  });
+}
+
+/**
+ * @returns {Promise<boolean>} 确认 true，取消 false
+ */
+export function askConfirm({ title, message = '', confirmText = '确定', danger = false }) {
+  const dialog = host();
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let onCancel = null;
+
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (onCancel) dialog.removeEventListener('cancel', onCancel);
+      if (dialog.open) dialog.close();
+      resolve(value);
+    };
+
+    onCancel = () => finish(false);
+
+    dialog.replaceChildren();
+
+    const cancel = el('button', { type: 'button', class: 'btn btn--quiet', text: '取消' });
+    const confirm = el('button', { type: 'submit', class: danger ? 'btn btn--danger' : 'btn btn--primary', text: confirmText });
+    const form = el('form', { class: 'dialog__form' }, [
+      el('h3', { class: 'dialog__title', text: title }),
+      message ? el('p', { class: 'dialog__desc', text: message }) : null,
+      el('div', { class: 'dialog__actions' }, [cancel, confirm]),
+    ]);
+
+    cancel.addEventListener('click', () => finish(false));
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      finish(true);
+    });
+
+    dialog.addEventListener('cancel', onCancel);
+    dialog.append(form);
+    if (dialog.open) dialog.close();
+    dialog.showModal();
+    confirm.focus();
+  });
+}
