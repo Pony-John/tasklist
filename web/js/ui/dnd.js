@@ -6,19 +6,27 @@
  *   - 可拖元素带 data-drag-kind="task|group"
  *   - 可放容器带 data-drop-list="tasks|groups"，任务容器另有 data-group-id
  *
- * 两种落点的方向不同，这里是最容易错的地方：
- *   - 分组卡片是横向平铺的（网格多列），判断「插到前半还是后半」要看 X；
- *   - 任务行是纵向堆叠的，要看 Y。
- *   用错轴会出现「点了右边却插到前面」这种别扭的手感。
+ * 两个容易踩的坑，这里都处理了：
+ *
+ * 1. 方向轴不同。分组卡片是横向平铺的（网格多列），判断「插到前半还是后半」看 X；
+ *    任务行是纵向堆叠的，看 Y。用错轴会出现「放右边却插到前面」。
+ *
+ * 2. 原生 DnD 的 drop 很脆。drop 只在「松手那一刻，指针所在元素刚收到过一次被
+ *    preventDefault 的 dragover」时才派发。鼠标快速划过时，浏览器常常只发了
+ *    dragenter 而没发 dragover，于是一松手就什么也不发生（这就是「拖拽有动画、
+ *    位置没变化」的典型原因）。所以这里不把 drop 当唯一入口：dragend 一定会触发，
+ *    它带着最终坐标，我们用 elementFromPoint 自己算一次落点，作为兜底。
+ *    两条路径共用同一个 commitAt()，保证「预览看到的」和「实际落下的」一致。
  */
 
 const MARK_CLASSES = ['is-drop-target', 'is-drop-before', 'is-drop-after'];
 
 export function enableDnd({ onTaskDrop, onGroupDrop }) {
-  let drag = null;
+  let drag = null;          // { kind, id }
   let draggingEl = null;
-  // 同一时刻只保留一个落点标记，记下来便于增量清除（dragover 每帧都会触发）
-  let markNode = null;
+  let dropped = false;      // 本次拖拽是否已经提交过
+  let cancelled = false;    // 是否按了 Esc 取消
+  let markNode = null;      // 当前落点标记节点，增量清理用
   let markCls = '';
 
   function clearMarks() {
@@ -40,26 +48,82 @@ export function enableDnd({ onTaskDrop, onGroupDrop }) {
     if (draggingEl) draggingEl.classList.remove('is-dragging');
     draggingEl = null;
     drag = null;
+    dropped = false;
+    cancelled = false;
   }
 
   /** 指针越过 row 的中线了吗。axis='x' 看左右，axis='y' 看上下 */
-  function isAfter(row, event, axis) {
+  function isAfter(row, point, axis) {
     const rect = row.getBoundingClientRect();
     return axis === 'x'
-      ? event.clientX - rect.left > rect.width / 2
-      : event.clientY - rect.top > rect.height / 2;
+      ? point.x - rect.left > rect.width / 2
+      : point.y - rect.top > rect.height / 2;
   }
 
-  /**
-   * 任务拖拽的落点：整个卡片都算落区，真正的容器是卡片里的 card__list。
-   * 这样不必精确命中窄窄的列表条，拖到卡片任何位置都能落进该组。
-   */
-  function resolveTaskList(target) {
-    const list = target.closest('[data-drop-list="tasks"]');
+  /** 任务拖拽的落点：整张卡片都算落区，真正的容器是卡片里的 card__list */
+  function resolveTaskList(el) {
+    const list = el.closest('[data-drop-list="tasks"]');
     if (list) return list;
-    const card = target.closest('.card');
+    const card = el.closest('.card');
     return card ? card.querySelector('[data-drop-list="tasks"]') : null;
   }
+
+  /** 屏幕坐标 → 落点描述。返回 null 表示这里不接受放置 */
+  function hitTest(x, y) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    const el = document.elementFromPoint(x, y);
+    if (!el) return null;
+
+    if (drag.kind === 'group') {
+      const board = el.closest('[data-drop-list="groups"]');
+      if (!board) return null;
+      return {
+        list: board,
+        row: el.closest('[data-drag-kind="group"]'),
+        axis: 'x',
+        key: 'groupId',
+        selector: '[data-drag-kind="group"]',
+      };
+    }
+
+    const list = resolveTaskList(el);
+    if (!list) return null;
+    return {
+      list,
+      row: el.closest('[data-task-id]'),
+      axis: 'y',
+      key: 'taskId',
+      selector: '[data-task-id]',
+    };
+  }
+
+  /** 唯一提交点：算 index、清痕迹、回调。返回是否真的落了 */
+  function commitAt(x, y) {
+    const hit = hitTest(x, y);
+    if (!hit) return false;
+
+    const { list, row, axis, key, selector } = hit;
+    const rows = [...list.querySelectorAll(selector)];
+    const ids = rows.map((item) => item.dataset[key]).filter((id) => id !== drag.id);
+
+    let index = ids.length;
+    if (row && row.dataset[key] !== drag.id) {
+      const at = ids.indexOf(row.dataset[key]);
+      if (at >= 0) index = at + (isAfter(row, { x, y }, axis) ? 1 : 0);
+    }
+
+    const kind = drag.kind;
+    const id = drag.id;
+    const toGroupId = kind === 'task' ? list.dataset.groupId : null;
+
+    clearAll();
+
+    if (kind === 'group' && onGroupDrop) onGroupDrop({ groupId: id, index });
+    else if (kind === 'task' && onTaskDrop) onTaskDrop({ taskId: id, toGroupId, index });
+    return true;
+  }
+
+  // ---------------------------------------------------------------- 生命周期
 
   document.addEventListener('dragstart', (event) => {
     const handle = event.target.closest('[data-drag-kind]');
@@ -74,6 +138,8 @@ export function enableDnd({ onTaskDrop, onGroupDrop }) {
     }
 
     draggingEl = handle;
+    dropped = false;
+    cancelled = false;
     handle.classList.add('is-dragging');
 
     if (event.dataTransfer) {
@@ -82,80 +148,46 @@ export function enableDnd({ onTaskDrop, onGroupDrop }) {
     }
   });
 
-  document.addEventListener('dragend', clearAll);
+  // Esc 取消：浏览器会触发 dragend，但位置是当时的指针位置，不能当成「放下了」
+  document.addEventListener(
+    'keydown',
+    (event) => {
+      if (drag && event.key === 'Escape') cancelled = true;
+    },
+    true,
+  );
 
   document.addEventListener('dragover', (event) => {
     if (!drag) return;
 
-    // ---------------- 拖分组：横向看 X，插到卡片左右两侧
-    if (drag.kind === 'group') {
-      const board = event.target.closest('[data-drop-list="groups"]');
-      if (!board) return;
-      event.preventDefault();
-
-      const row = event.target.closest('[data-drag-kind="group"]');
-      if (row && row.dataset.groupId !== drag.id) {
-        mark(row, isAfter(row, event, 'x') ? 'is-drop-after' : 'is-drop-before');
-      } else if (!row) {
-        mark(board, 'is-drop-target');
-      }
-      return;
-    }
-
-    // ---------------- 拖任务：纵向看 Y，插到任务行上下两侧
-    const list = resolveTaskList(event.target);
-    if (!list) return;
+    // 先无条件允许放置：禁止落在卡片之间的空隙、页面空白处时被浏览器判为「不可放」
     event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
 
-    const row = event.target.closest('[data-task-id]');
-    if (row && row.dataset.taskId !== drag.id && list.contains(row)) {
-      mark(row, isAfter(row, event, 'y') ? 'is-drop-after' : 'is-drop-before');
+    const hit = hitTest(event.clientX, event.clientY);
+    if (!hit) return;
+
+    if (hit.row && hit.row.dataset[hit.key] !== drag.id) {
+      mark(hit.row, isAfter(hit.row, { x: event.clientX, y: event.clientY }, hit.axis) ? 'is-drop-after' : 'is-drop-before');
     } else {
-      mark(list, 'is-drop-target');
+      mark(hit.list, 'is-drop-target');
     }
   });
 
   document.addEventListener('drop', (event) => {
     if (!drag) return;
+    event.preventDefault();
+    dropped = true;
+    commitAt(event.clientX, event.clientY);
+  });
 
-    if (drag.kind === 'group') {
-      const board = event.target.closest('[data-drop-list="groups"]');
-      if (!board || !onGroupDrop) return;
-      event.preventDefault();
-
-      const rows = [...board.querySelectorAll('[data-drag-kind="group"]')];
-      const ids = rows.map((row) => row.dataset.groupId).filter((id) => id !== drag.id);
-      const target = event.target.closest('[data-drag-kind="group"]');
-      let index = ids.length;
-
-      if (target && target.dataset.groupId !== drag.id) {
-        const at = ids.indexOf(target.dataset.groupId);
-        if (at >= 0) index = at + (isAfter(target, event, 'x') ? 1 : 0);
-      }
-
-      const groupId = drag.id;
-      clearAll();
-      onGroupDrop({ groupId, index });
+  document.addEventListener('dragend', (event) => {
+    // drop 没被派发时的兜底：用最终坐标自己算一次
+    if (drag && !dropped && !cancelled) {
+      const ok = commitAt(event.clientX, event.clientY);
+      if (!ok) clearAll();
       return;
     }
-
-    const list = resolveTaskList(event.target);
-    if (!list || !onTaskDrop) return;
-    event.preventDefault();
-
-    const rows = [...list.querySelectorAll('[data-task-id]')];
-    const ids = rows.map((row) => row.dataset.taskId).filter((id) => id !== drag.id);
-    const target = event.target.closest('[data-task-id]');
-    let index = ids.length;
-
-    if (target && target.dataset.taskId !== drag.id && list.contains(target)) {
-      const at = ids.indexOf(target.dataset.taskId);
-      if (at >= 0) index = at + (isAfter(target, event, 'y') ? 1 : 0);
-    }
-
-    const taskId = drag.id;
-    const toGroupId = list.dataset.groupId;
     clearAll();
-    onTaskDrop({ taskId, toGroupId, index });
   });
 }
