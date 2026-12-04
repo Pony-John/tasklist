@@ -26,6 +26,7 @@
 /* ---------- 分组卡片 ---------- */
 
 .card {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -49,9 +50,30 @@
   box-shadow: 0 0 0 1px var(--accent);
 }
 
+/* 分组的插入位置：卡片左/内侧描边（横向平铺，所以看左右）。
+   注意不能用卡片外侧的竖线——.card 有 overflow:hidden 会把它裁掉。 */
+.card.is-drop-before {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.card.is-drop-after {
+  box-shadow: inset -3px 0 0 var(--accent);
+}
+
+/* 拖到画布空白处：排到最后 */
+.board.is-drop-target {
+  box-shadow: inset 0 0 0 2px var(--accent);
+  border-radius: var(--radius-2);
+}
+
 .card__head {
   position: relative;
   padding: var(--space-3) var(--space-3) var(--space-2);
+  cursor: grab;
+}
+
+.card__head:active {
+  cursor: grabbing;
 }
 
 .card__heading {
@@ -130,6 +152,15 @@
   padding: 6px var(--space-2);
   border-bottom: 1px solid var(--line);
   user-select: none;
+  cursor: grab;
+}
+
+.task:active {
+  cursor: grabbing;
+}
+
+.task[data-deleted="true"] {
+  cursor: default;
 }
 
 .task:last-child {
@@ -153,8 +184,22 @@
   opacity: 0.35;
 }
 
+/* 任务的插入位置：行的上下两条边（任务纵向堆叠，所以是上下） */
+.task.is-drop-before {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+
+.task.is-drop-after {
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
 .task.is-drop-target {
   background: var(--accent-soft);
+}
+
+/* 拖到空组或是卡片空白处：整块列表描边 */
+.card__list.is-drop-target {
+  box-shadow: inset 0 0 0 2px var(--accent);
 }
 
 /* 勾选圆点 */
