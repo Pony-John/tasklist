@@ -1,5 +1,5 @@
 /* ============================================================
-   组件层：分组栏条目、内容区头部、任务行、回收站、弹窗、轻提示
+   组件层：分组卡片、任务行、回收站、弹窗、轻提示
    一律引用 tokens.css 的变量；颜色/间距调整只回 tokens 改。
    ============================================================ */
 
@@ -23,96 +23,101 @@
   color: var(--danger);
 }
 
-/* ---------- 左侧分组条目 ---------- */
+/* ---------- 分组卡片 ---------- */
 
-.group-list {
+.card {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-}
-
-.group {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
-  border-radius: var(--radius-1);
-  cursor: pointer;
-  user-select: none;
-}
-
-.group:hover {
-  background: var(--bg-hover);
-}
-
-.group.is-active {
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-
-.group__name {
-  flex: 1;
   min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-2);
+  background: var(--bg);
+  box-shadow: var(--shadow-1);
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: var(--text-sm);
 }
 
-.group__count {
-  flex: none;
-  font-size: var(--text-xs);
-  color: var(--fg-muted);
-  font-variant-numeric: tabular-nums;
+.card:hover {
+  border-color: var(--line-strong);
 }
 
-.group.is-dragging {
+.card.is-dragging {
   opacity: 0.45;
 }
 
-.group.is-drop-target {
-  box-shadow: inset 0 2px 0 var(--accent);
+.card.is-drop-target {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
 }
 
-/* ---------- 内容区头部 ---------- */
-
-.content__head {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--space-3);
-  margin-bottom: var(--space-4);
-  padding-bottom: var(--space-3);
-  border-bottom: 1px solid var(--line);
+.card__head {
+  position: relative;
+  padding: var(--space-3) var(--space-3) var(--space-2);
 }
 
-.content__title {
-  font-size: var(--text-xl);
+.card__heading {
+  min-width: 0;
+  padding-right: 72px;
 }
 
-.content__sub {
+.card__title {
+  font-size: var(--text-lg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.card__meta {
+  display: block;
   margin-top: 2px;
   font-size: var(--text-xs);
   color: var(--fg-muted);
 }
 
-.content__tools {
+.card__tools {
+  position: absolute;
+  top: var(--space-2);
+  right: var(--space-2);
   display: flex;
-  gap: var(--space-2);
-  margin-left: auto;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
 }
 
-/* ---------- 任务区与任务行 ---------- */
-
-.task-area {
-  border: 1px solid var(--line);
-  border-radius: var(--radius-2);
-  overflow: hidden;
+.card:hover .card__tools,
+.card:focus-within .card__tools {
+  opacity: 1;
 }
 
-.task-area.is-drop-target {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 1px var(--accent);
+.card__note {
+  padding: 0 var(--space-3) var(--space-2);
+  font-size: var(--text-xs);
+  color: var(--fg-faint);
+  line-height: 1.45;
 }
+
+.card__list {
+  flex: 1;
+  min-height: 56px;
+  border-top: 1px solid var(--line);
+}
+
+.card__empty {
+  padding: var(--space-4) var(--space-3);
+  font-size: var(--text-sm);
+  color: var(--fg-faint);
+}
+
+.card__foot {
+  padding: var(--space-2) var(--space-2);
+  border-top: 1px dashed var(--line);
+}
+
+.card__foot .btn {
+  width: 100%;
+  justify-content: flex-start;
+}
+
+/* ---------- 任务列表 ---------- */
 
 .task-list {
   border-top: 0;
@@ -122,7 +127,7 @@
   display: flex;
   align-items: flex-start;
   gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
+  padding: 6px var(--space-2);
   border-bottom: 1px solid var(--line);
   user-select: none;
 }
@@ -238,7 +243,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 40ch;
+  max-width: 28ch;
 }
 
 /* 任务行内按钮：默认淡出，悬停显示，减少视觉噪音 */
@@ -263,17 +268,20 @@
 /* ---------- 空态 ---------- */
 
 .empty {
-  padding: var(--space-4) var(--space-2);
+  padding: var(--space-5) 0;
   color: var(--fg-faint);
   font-size: var(--text-sm);
 }
 
-/* ---------- 回收站 ---------- */
+.board > .empty {
+  grid-column: 1 / -1;
+}
+
+/* ---------- 回收站（卡片底部） ---------- */
 
 .trash {
-  margin-top: var(--space-4);
   border-top: 1px dashed var(--line);
-  padding-top: var(--space-3);
+  padding: var(--space-2) var(--space-3);
 }
 
 .trash summary {

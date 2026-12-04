@@ -1,5 +1,5 @@
 /* ============================================================
-   布局层：顶栏 + 左侧分组栏 + 右侧内容区
+   布局层：顶栏 + 平铺卡片画布
    只负责"盒子放哪儿、多大"，不负责盒子里装什么。
    ============================================================ */
 
@@ -16,51 +16,40 @@
   background: var(--bg);
 }
 
-.brand {
+.topbar__title {
   font-size: var(--text-lg);
   font-weight: 600;
 }
 
-.topbar__actions {
+.topbar__tools {
   display: flex;
   align-items: center;
   gap: var(--space-2);
   margin-left: auto;
 }
 
-/* 左栏固定 280px，右栏吃掉剩余宽度；两栏各自滚动 */
-.shell {
+/* 平铺画布：自适应列数，卡片各自高度（align-items: start 防止被拉齐） */
+.board {
   display: grid;
-  grid-template-columns: 280px minmax(0, 1fr);
-  height: calc(100vh - var(--topbar-h));
-}
-
-.sidebar {
-  overflow-y: auto;
-  padding: var(--space-2);
-  border-right: 1px solid var(--line);
-  background: var(--bg-subtle);
-}
-
-.content {
-  overflow-y: auto;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  align-items: start;
+  gap: var(--space-4);
   padding: var(--space-5);
+  min-height: calc(100vh - var(--topbar-h));
 }
 
-/* 窄屏：分组栏横过来放顶部，限高 40vh */
-@media (max-width: 860px) {
-  .shell {
+/* 极窄屏：单列铺满 */
+@media (max-width: 680px) {
+  .board {
     grid-template-columns: 1fr;
-    grid-template-rows: auto minmax(0, 1fr);
-  }
-
-  .sidebar {
-    max-height: 40vh;
-    border-right: 0;
-    border-bottom: 1px solid var(--line);
-  }
-
-  .content {
     padding: var(--space-3);
+    gap: var(--space-3);
+  }
+}
+
+/* 中屏：两列，避免 320 的最小值在 700px 宽时只放一列显得孤零零 */
+@media (min-width: 681px) and (max-width: 1040px) {
+  .board {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }

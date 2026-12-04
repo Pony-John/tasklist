@@ -1,118 +1,103 @@
 /**
  * 视图层：state → DOM。纯渲染，不 fetch、不弹窗、不改 state。
  *
- * 布局形态：左侧分组栏（可点选、可拖拽排序）+ 右侧当前分组任务区。
- * 换布局（平铺卡片、看板、时间轴）只改这个文件。
+ * 布局形态：一个平铺画布，每个分组一张卡片（圆角矩形），卡片内是该组任务。
+ * 换布局（看板、列表、时间轴）只改这个文件，数据层与状态层不参与。
  */
 
 import { el, clear } from './dom.js';
-import { countsOf, deletedTasksOf, groupById, sortedGroups, tasksOf } from '../core/selectors.js';
+import { countsOf, deletedTasksOf, sortedGroups, tasksOf } from '../core/selectors.js';
 import { formatDue } from './format.js';
 
-export function render({ state, ui }) {
-  renderSidebar(state, ui);
-  renderContent(state, ui);
-}
-
-// ---------------------------------------------------------------- 左侧分组栏
-
-function renderSidebar(state, ui) {
-  const sidebar = document.getElementById('sidebar');
-  clear(sidebar);
+export function render({ state }) {
+  const board = document.getElementById('board');
+  clear(board);
 
   const groups = sortedGroups(state);
   if (groups.length === 0) {
-    sidebar.append(el('div', { class: 'empty', text: '还没有分组。点右上角「+ 新建分组」。' }));
+    board.append(el('div', { class: 'empty', text: '还没有分组。点右上角「+ 新建分组」。' }));
     return;
   }
 
-  sidebar.append(
-    el('ul', { class: 'group-list' }, groups.map((group) => groupRow(state, group, ui))),
-  );
+  for (const group of groups) board.append(cardEl(state, group));
 }
 
-function groupRow(state, group, ui) {
-  const counts = countsOf(state, group.group_id);
-  return el(
-    'li',
-    {
-      class: `group${group.group_id === ui.activeGroupId ? ' is-active' : ''}`,
-      'data-group-id': group.group_id,
-      'data-action': 'select-group',
-      draggable: 'true',
-      'data-drag-kind': 'group',
-      title: '拖动可调整分组顺序',
-    },
-    [
-      el('span', { class: 'group__name', text: group.name }),
-      el('span', { class: 'group__count', text: String(counts.open) }),
-    ],
-  );
-}
+// ---------------------------------------------------------------- 卡片
 
-// ---------------------------------------------------------------- 右侧任务区
-
-function renderContent(state, ui) {
-  const content = document.getElementById('content');
-  clear(content);
-
-  const groups = sortedGroups(state);
-  const group = groupById(state, ui.activeGroupId) ?? groups[0];
-  if (!group) return;
-
+function cardEl(state, group) {
   const counts = countsOf(state, group.group_id);
   const tasks = tasksOf(state, group.group_id);
   const deleted = deletedTasksOf(state, group.group_id);
 
-  const sub = `${counts.open} 待办 · ${counts.suspended} 挂起 · ${counts.done} 完成`;
+  const head = el('header', { class: 'card__head' }, [
+    el('div', { class: 'card__heading' }, [
+      el('h2', { class: 'card__title', text: group.name, title: group.name }),
+      el('span', { class: 'card__meta', text: metaLine(counts) }),
+    ]),
+    el('div', { class: 'card__tools' }, [
+      el('button', {
+        type: 'button',
+        class: 'btn btn--mini btn--quiet',
+        'data-action': 'edit-group',
+        'data-id': group.group_id,
+        text: '设置',
+      }),
+      group.group_id === '0'
+        ? null
+        : el('button', {
+            type: 'button',
+            class: 'btn btn--mini btn--danger',
+            'data-action': 'delete-group',
+            'data-id': group.group_id,
+            text: '删除',
+          }),
+    ]),
+  ]);
 
-  content.append(
-    el('header', { class: 'content__head' }, [
-      el('div', {}, [
-        el('h2', { class: 'content__title', text: group.name }),
-        el('p', { class: 'content__sub', text: sub }),
-      ]),
-      el('div', { class: 'content__tools' }, [
+  // 拖拽落点容器覆盖整个列表区（含空态），比只挂在 <ul> 上更好拖
+  const list = el('div', {
+    class: 'card__list',
+    'data-drop-list': 'tasks',
+    'data-group-id': group.group_id,
+  }, [
+    tasks.length === 0
+      ? el('div', { class: 'card__empty', text: '暂无任务，可把别的卡片里的任务拖进来' })
+      : el('ul', { class: 'task-list' }, tasks.map((task) => taskRow(task))),
+  ]);
+
+  return el(
+    'article',
+    {
+      class: 'card',
+      'data-group-id': group.group_id,
+      draggable: 'true',
+      'data-drag-kind': 'group',
+      title: '拖动卡片可调整分组顺序',
+    },
+    [
+      head,
+      group.note ? el('p', { class: 'card__note', text: group.note }) : null,
+      list,
+      deleted.length > 0 ? trashEl(deleted) : null,
+      el('footer', { class: 'card__foot' }, [
         el('button', {
           type: 'button',
-          class: 'btn',
+          class: 'btn btn--mini btn--quiet',
           'data-action': 'new-task',
           'data-group-id': group.group_id,
           text: '+ 新建任务',
         }),
-        el('button', {
-          type: 'button',
-          class: 'btn btn--quiet',
-          'data-action': 'edit-group',
-          'data-id': group.group_id,
-          text: '设置',
-        }),
-        group.group_id === '0'
-          ? null
-          : el('button', {
-              type: 'button',
-              class: 'btn btn--danger',
-              'data-action': 'delete-group',
-              'data-id': group.group_id,
-              text: '删除',
-            }),
       ]),
-    ]),
+    ],
   );
+}
 
-  content.append(
-    el(
-      'div',
-      { class: 'task-area', 'data-drop-list': 'tasks', 'data-group-id': group.group_id },
-      [
-        tasks.length === 0
-          ? el('div', { class: 'empty', text: '这个分组还没有任务。' })
-          : el('ul', { class: 'task-list' }, tasks.map((task) => taskRow(task))),
-      ],
-    ),
-  );
-
-  if (deleted.length > 0) content.append(trashEl(deleted));
+function metaLine(counts) {
+  const parts = [];
+  if (counts.open > 0) parts.push(`${counts.open} 待办`);
+  if (counts.suspended > 0) parts.push(`${counts.suspended} 挂起`);
+  if (counts.done > 0) parts.push(`${counts.done} 完成`);
+  return parts.length > 0 ? parts.join(' · ') : '空分组';
 }
 
 function trashEl(deleted) {

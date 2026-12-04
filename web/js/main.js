@@ -19,7 +19,6 @@ const THEMES = ['light', 'dark', 'contrast'];
 const THEME_KEY = 'tasklist.theme';
 
 const ui = {
-  activeGroupId: '0',
   theme: loadTheme(),
 };
 
@@ -36,11 +35,7 @@ boot();
 // ---------------------------------------------------------------- 渲染与连接
 
 function draw() {
-  const state = store.getState();
-  if (state.groups.length > 0 && !groupById(state, ui.activeGroupId)) {
-    ui.activeGroupId = sortedGroups(state)[0].group_id;
-  }
-  render({ state, ui });
+  render({ state: store.getState(), ui });
 }
 
 function setConn(state, text) {
@@ -80,11 +75,6 @@ function onClick(event) {
   const id = trigger.dataset.id ?? null;
 
   switch (action) {
-    case 'select-group':
-      ui.activeGroupId = trigger.dataset.groupId;
-      draw();
-      return;
-
     case 'theme':
       cycleTheme();
       return;
@@ -110,7 +100,7 @@ function onClick(event) {
       return;
 
     case 'new-task':
-      guard(() => newTaskFlow(trigger.dataset.groupId ?? ui.activeGroupId));
+      guard(() => newTaskFlow(trigger.dataset.groupId ?? '0'));
       return;
 
     case 'edit-task':
