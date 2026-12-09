@@ -12,6 +12,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { createStore, StoreError, INBOX_ID, localISO, normalizeDueAt } from './store.mjs';
 import { createServer } from './api.mjs';
+import { acquireLock, LockError } from './lock.mjs';
+import { createSync } from './sync.mjs';
 
 /** 造一个临时库：时钟每次调用 +1s，保证时间戳与 ID 可预测地递增 */
 function workspace(options = {}) {
@@ -439,6 +441,286 @@ test('HTTP 接口：健康检查、创建、软删、409 保护', async () => {
     });
     assert.equal(bad.status, 400);
     assert.equal((await bad.json()).error.code, 'BAD_JSON');
+  } finally {
+    server.close();
+    ws.dispose();
+  }
+});
+
+// ---------------------------------------------------------------- 实例锁
+
+test('实例锁：占用时拒绝启动、死进程锁可回收、释放后消失', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasklock-'));
+  const lockPath = path.join(dir, 'server.lock');
+  try {
+    const first = acquireLock({ lockPath, pid: 1111, heartbeatMs: 60_000, isAlive: () => true });
+    assert.equal(fs.existsSync(lockPath), true);
+
+    assert.throws(
+      () => acquireLock({ lockPath, pid: 2222, heartbeatMs: 60_000, isAlive: () => true }),
+      (error) => error instanceof LockError && error.code === 'LOCK_HELD',
+    );
+
+    first.release();
+    assert.equal(fs.existsSync(lockPath), false, 'release 后锁文件应消失');
+
+    // 伪造一个"进程已死 + 心跳过期"的残留锁
+    fs.writeFileSync(lockPath, JSON.stringify({
+      pid: 999_999, host: os.hostname(), started_at: '2026-12-01T00:00:00.000Z', heartbeat_at: '2026-12-01T00:00:00.000Z',
+    }), 'utf8');
+    const second = acquireLock({ lockPath, pid: 3333, staleMs: 30_000, heartbeatMs: 60_000, isAlive: () => false });
+    assert.equal(JSON.parse(fs.readFileSync(lockPath, 'utf8')).pid, 3333, '应回收陈旧锁并写入自己的 pid');
+    second.release();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------- 整体替换（灾难恢复）
+
+test('replaceAll：替换前留备份、schema 过新时原文件不动', () => {
+  const ws = workspace();
+  try {
+    ws.store.createTask({ title: '本地任务' });
+    const before = ws.store.listTasks().length;
+
+    const result = ws.store.replaceAll({
+      schema_version: 1,
+      groups: [],
+      tasks: [],
+    });
+    assert.equal(result.stats.tasks, 0);
+    assert.equal(ws.store.listTasks().length, 0);
+    assert.equal(fs.existsSync(path.join(ws.dir, result.backup)), true, '应留下恢复前备份');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(ws.dir, result.backup), 'utf8')).tasks.length, before);
+
+    const fileText = fs.readFileSync(ws.file, 'utf8');
+    assert.throws(
+      () => ws.store.replaceAll({ schema_version: 99, groups: [], tasks: [] }),
+      (error) => error.code === 'SCHEMA_TOO_NEW',
+    );
+    assert.equal(fs.readFileSync(ws.file, 'utf8'), fileText, '校验失败不得改写数据文件');
+  } finally {
+    ws.dispose();
+  }
+});
+
+// ---------------------------------------------------------------- 云端快照（内存假客户端）
+
+const SYNC_COPY = {
+  remoteRoot: 'task-backup',
+  hourlyFrom: 6,
+  hourlyTo: 23,
+  keepDays: 7,
+  modKeep: 3,
+  debounceMs: 100,
+  timeoutMs: 5000,
+  pushOnExit: false,
+};
+
+function memoryClient() {
+  const files = new Map();
+  return {
+    files,
+    async ensureDir() { return true; },
+    async put(key, text) { files.set(key, text); return 201; },
+    async move(from, key) { files.set(key, files.get(from)); files.delete(from); return 201; },
+    async putAtomic(key, text) { files.set(key, text); return 'put'; },
+    async get(key) { return files.has(key) ? files.get(key) : null; },
+    async head(key) { return files.has(key) ? { contentLength: files.get(key).length } : null; },
+    async del(key) {
+      files.delete(key);
+      for (const item of [...files.keys()]) if (item.startsWith(`${key}/`)) files.delete(item);
+      return true;
+    },
+    async propfind(dir) {
+      const prefix = `${dir}/`;
+      const out = new Set();
+      for (const key of files.keys()) {
+        if (key.startsWith(prefix)) out.add(`${dir}/${key.slice(prefix.length).split('/')[0]}`);
+      }
+      return [...out];
+    },
+  };
+}
+
+/** 云端文件名里的日期段：2026_12_09 */
+const fileStamp = (date) => `${date.getFullYear()}_${String(date.getMonth() + 1).padStart(2, '0')}_${String(date.getDate()).padStart(2, '0')}`;
+
+test('sync：latest 与 meta、小时快照扁平命名、修改快照时间戳命名', async () => {
+  const ws = workspace();
+  const client = memoryClient();
+  const stateFile = path.join(ws.dir, 'sync-state.json');
+  let clock = new Date(2026, 11, 9, 10, 30, 0);
+  const sync = createSync({
+    store: ws.store, config: SYNC_COPY, client, stateFile,
+    now: () => clock,
+  });
+  try {
+    const hour = await sync.push('hour');
+    assert.equal(hour.ok, true);
+    assert.equal(client.files.has('task-backup/latest.json'), true);
+    assert.equal(client.files.has('task-backup/latest.meta.json'), true);
+    // 扁平：hourly 下直接是文件，日期段用下划线，日期与小时之间 4 个下划线
+    assert.equal(client.files.has('task-backup/hourly/2026_12_09____10.json'), true);
+
+    const meta = JSON.parse(client.files.get('task-backup/latest.meta.json'));
+    assert.equal(meta.reason, 'hour');
+    assert.equal(typeof meta.sha256, 'string');
+    assert.match(meta.exported_at, /\+08:00$|\+00:00$/);
+
+    // 修改快照：文件名精确到秒
+    clock = new Date(2026, 11, 9, 10, 30, 5);
+    assert.equal((await sync.push('modify')).ok, true);
+    assert.equal(client.files.has('task-backup/mod/2026_12_09____10_30_05.json'), true);
+
+    clock = new Date(2026, 11, 9, 10, 30, 6);
+    assert.equal((await sync.push('modify')).ok, true);
+    assert.equal(client.files.has('task-backup/mod/2026_12_09____10_30_06.json'), true);
+
+    // 同一秒再推一次：覆盖同名文件，不新增
+    assert.equal((await sync.push('modify')).ok, true);
+    const modFiles = [...client.files.keys()].filter((key) => key.startsWith('task-backup/mod/'));
+    assert.equal(modFiles.length, 2);
+  } finally {
+    await sync.stop({ finalPush: false });
+    ws.dispose();
+  }
+});
+
+test('sync：小时快照按 keepDays 滚动清理（扁平文件名）', async () => {
+  const ws = workspace();
+  const client = memoryClient();
+  const sync = createSync({
+    store: ws.store, config: SYNC_COPY, client, stateFile: path.join(ws.dir, 'sync-state.json'),
+    now: () => new Date(2026, 11, 9, 9, 0, 0),
+  });
+  try {
+    for (let i = 1; i <= 12; i += 1) {
+      const day = new Date(2026, 11, i);
+      client.files.set(`task-backup/hourly/${fileStamp(day)}____08.json`, '{}');
+    }
+    await sync.pruneHourly();
+
+    // 今天 12-09，keepDays=7 → 保留 12-03 ~ 12-09，删 12-01、12-02
+    assert.equal(client.files.has('task-backup/hourly/2026_12_01____08.json'), false);
+    assert.equal(client.files.has('task-backup/hourly/2026_12_02____08.json'), false);
+    assert.equal(client.files.has('task-backup/hourly/2026_12_03____08.json'), true);
+    assert.equal(client.files.has('task-backup/hourly/2026_12_09____08.json'), true);
+  } finally {
+    await sync.stop({ finalPush: false });
+    ws.dispose();
+  }
+});
+
+test('sync：修改快照按数量滚动，只保留最新 modKeep 份', async () => {
+  const ws = workspace();
+  const client = memoryClient();
+  const sync = createSync({
+    store: ws.store, config: SYNC_COPY, client, stateFile: path.join(ws.dir, 'sync-state.json'),
+    now: () => new Date(2026, 11, 9, 12, 0, 0),
+  });
+  try {
+    for (let i = 1; i <= 6; i += 1) {
+      client.files.set(`task-backup/mod/2026_12_09____10_00_0${i}.json`, '{}');
+    }
+    const result = await sync.pruneMod();
+    assert.equal(result.removed, 3, 'modKeep=3，6 份里应删掉最旧的 3 份');
+    assert.equal(client.files.has('task-backup/mod/2026_12_09____10_00_01.json'), false);
+    assert.equal(client.files.has('task-backup/mod/2026_12_09____10_00_03.json'), false);
+    assert.equal(client.files.has('task-backup/mod/2026_12_09____10_00_04.json'), true);
+    assert.equal(client.files.has('task-backup/mod/2026_12_09____10_00_06.json'), true);
+  } finally {
+    await sync.stop({ finalPush: false });
+    ws.dispose();
+  }
+});
+
+test('sync.pull：用云端快照替换本地并留下备份，非法键被拒绝', async () => {
+  const ws = workspace();
+  const client = memoryClient();
+  const sync = createSync({
+    store: ws.store, config: SYNC_COPY, client, stateFile: path.join(ws.dir, 'sync-state.json'),
+    now: () => new Date(2026, 11, 9, 11, 0, 0),
+  });
+  try {
+    await sync.push('modify');
+    const remoteCount = JSON.parse(client.files.get('task-backup/latest.json')).tasks.length;
+
+    ws.store.createTask({ title: '本地新增' });
+    assert.equal(ws.store.listTasks().length, remoteCount + 1);
+
+    const result = await sync.pull('latest.json');
+    assert.equal(result.stats.tasks, remoteCount);
+    assert.equal(fs.existsSync(path.join(ws.dir, result.backup)), true, '替换前应备份本地数据');
+    assert.equal(result.sha256.length, 64);
+
+    await assert.rejects(() => sync.pull('../secret.json'), (error) => error.code === 'BAD_KEY');
+    await assert.rejects(() => sync.pull('/abs/path.json'), (error) => error.code === 'BAD_KEY');
+    await assert.rejects(() => sync.pull('latest.txt'), (error) => error.code === 'BAD_KEY');
+    await assert.rejects(() => sync.pull('hourly/2099-01-01/00.json'), (error) => error.code === 'REMOTE_NOT_FOUND');
+  } finally {
+    await sync.stop({ finalPush: false });
+    ws.dispose();
+  }
+});
+
+test('HTTP /api/sync：状态、立即推送、拉取需确认、未启用返回 503', async () => {
+  const ws = workspace();
+  const client = memoryClient();
+  const sync = createSync({
+    store: ws.store, config: SYNC_COPY, client, stateFile: path.join(ws.dir, 'sync-state.json'),
+    now: () => new Date(2026, 11, 9, 12, 0, 0),
+  });
+  const server = createServer(ws.store, { sync });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}/api`;
+
+  try {
+    const status = await (await fetch(`${base}/sync`)).json();
+    assert.equal(status.ok, true);
+    assert.equal(status.data.remoteRoot, 'task-backup');
+    assert.equal(status.data.keepDays, 7);
+
+    const pushed = await (await fetch(`${base}/sync/push`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ reason: 'modify' }),
+    })).json();
+    assert.equal(pushed.ok, true);
+    assert.equal(pushed.data.reason, 'modify');
+
+    const noConfirm = await fetch(`${base}/sync/pull`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+    });
+    assert.equal(noConfirm.status, 400);
+    assert.equal((await noConfirm.json()).error.code, 'CONFIRM_REQUIRED');
+
+    const pulled = await (await fetch(`${base}/sync/pull`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ confirm: 'REPLACE_LOCAL' }),
+    })).json();
+    assert.equal(pulled.ok, true);
+    assert.equal(pulled.data.key, 'latest.json');
+
+    const badKey = await fetch(`${base}/sync/pull`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ confirm: 'REPLACE_LOCAL', key: '../x.json' }),
+    });
+    assert.equal(badKey.status, 400);
+    assert.equal((await badKey.json()).error.code, 'BAD_KEY');
+  } finally {
+    server.close();
+    ws.dispose();
+  }
+});
+
+test('HTTP /api/sync：未接同步模块时返回 503', async () => {
+  const ws = workspace();
+  const server = createServer(ws.store);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/api/sync`);
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).error.code, 'SYNC_DISABLED');
   } finally {
     server.close();
     ws.dispose();

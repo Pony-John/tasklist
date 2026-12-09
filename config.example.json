@@ -1,0 +1,25 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8787,
+    "dataFile": "data/tasks.json",
+    "syncStateFile": "data/sync-state.json",
+    "lockFile": "data/server.lock",
+    "singleInstance": true,
+    "lockStaleMs": 30000
+  },
+  "sync": {
+    "enabled": true,
+    "url": "https://dav.jianguoyun.com/dav",
+    "username": "你的坚果云注册邮箱",
+    "password": "坚果云应用密码（不是登录密码）",
+    "remoteRoot": "task-backup",
+    "hourlyFrom": 6,
+    "hourlyTo": 23,
+    "keepDays": 7,
+    "modKeep": 100,
+    "debounceMs": 2000,
+    "timeoutMs": 20000,
+    "pushOnExit": true
+  }
+}

@@ -64,6 +64,7 @@ function readBody(req) {
 export function createServer(store, options = {}) {
   const prefix = (options.prefix ?? '/api').replace(/\/+$/, '');
   const fallback = typeof options.fallback === 'function' ? options.fallback : null;
+  const sync = options.sync ?? null;
 
   const server = http.createServer((req, res) => {
     route(req, res).catch((error) => {
@@ -103,6 +104,14 @@ export function createServer(store, options = {}) {
     }
     if (method === 'GET' && routePath === '/state') return ok(store.snapshot());
     if (method === 'GET' && routePath === '/validate') return ok({ issues: store.validate() });
+
+    // ---- 云端同步（只读状态）
+    if (method === 'GET' && routePath === '/sync') {
+      if (!sync) {
+        return send(res, 503, { ok: false, error: { code: 'SYNC_DISABLED', message: '云端同步未启用（缺少配置或凭据）' } });
+      }
+      return ok(sync.status());
+    }
     if (method === 'GET' && routePath === '/groups') return ok(store.listGroups());
     if (method === 'GET' && routePath === '/tasks') {
       return ok(store.listTasks({
@@ -117,6 +126,31 @@ export function createServer(store, options = {}) {
     if (method === 'PUT' && routePath === '/groups/order') {
       const body = await readBody(req);
       return ok(store.reorderGroups(body.ids ?? body.order));
+    }
+
+    // ---- 云端同步（写操作）
+    if (method === 'POST' && routePath === '/sync/push') {
+      if (!sync) {
+        return send(res, 503, { ok: false, error: { code: 'SYNC_DISABLED', message: '云端同步未启用（缺少配置或凭据）' } });
+      }
+      const body = await readBody(req);
+      const reason = body.reason === 'hour' ? 'hour' : 'modify';
+      return ok(await sync.pushNow(reason));
+    }
+    if (method === 'POST' && routePath === '/sync/pull') {
+      if (!sync) {
+        return send(res, 503, { ok: false, error: { code: 'SYNC_DISABLED', message: '云端同步未启用（缺少配置或凭据）' } });
+      }
+      const body = await readBody(req);
+      if (body.confirm !== 'REPLACE_LOCAL') {
+        throw new StoreError('CONFIRM_REQUIRED', '灾难恢复会用云端备份覆盖本地数据，必须传 {"confirm":"REPLACE_LOCAL"}', 400);
+      }
+      const key = typeof body.key === 'string' && body.key.trim() !== '' ? body.key.trim() : 'latest.json';
+      try {
+        return ok(await sync.pull(key));
+      } catch (error) {
+        throw new StoreError(error.code ?? 'SYNC_PULL_FAILED', error.message ?? '从云端恢复失败', error.status ?? 502);
+      }
     }
 
     // ---- 任务写操作（注意 /tasks/order 必须先于 /tasks/:id）

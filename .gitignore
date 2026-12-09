@@ -5,7 +5,16 @@ node_modules/
 data/*.json
 !data/.gitkeep
 
+# 实例锁（运行时产生）
+data/server.lock
+
 # 临时与损坏备份
 .tmp/
 *.tmp
 *.corrupt-*
+data/*.before-restore-*
+
+# 本地凭据：绝对不能提交
+config.local.json
+.env
+.env.*

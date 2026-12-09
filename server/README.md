@@ -9,7 +9,10 @@ cd C:\Users\topfeel\DoubaoWork\chats\2026-12-04\new-chat
 node server/index.mjs                 # http://127.0.0.1:8787，数据写 data/tasks.json
 node server/index.mjs --port 9000     # 换端口
 node server/index.mjs --data D:\x.json # 换数据文件
-node --test server/test.mjs           # 20 个用例
+node server/index.mjs --sync 0        # 临时关闭云端备份，只本地跑
+node server/index.mjs --sync 1        # 强制开启云端备份（覆盖配置里的 enabled）
+node server/index.mjs --config D:\c.json # 换配置文件
+node --test server/test.mjs           # 27 个用例
 ```
 
 同一个地址就是前端页面：浏览器打开 `http://127.0.0.1:8787/`。接口在 `/api/*`，其余路径由 `static.mjs` 托管 `web/` 目录。
@@ -63,8 +66,11 @@ const { ok, data, error } = await res.json();
 | PUT | `/api/tasks/:id/status` | `{status, suspend_reason?}` |
 | POST | `/api/tasks/:id/move` | `{group_id, index?}` 跨组移动 |
 | PUT | `/api/tasks/order` | `{group_id, ids}` 覆盖该组全部活任务 |
+| GET | `/api/sync` | 云端备份状态（不含密码） |
+| POST | `/api/sync/push` | 立即推一份，`{reason: "hour"\|"modify"}` |
+| POST | `/api/sync/pull` | **灾难恢复**：拉云端覆盖本地，必须 `{confirm:"REPLACE_LOCAL"}` |
 
-错误码：`BAD_TITLE` `BAD_NAME` `BAD_STATUS` `MISSING_REASON` `BAD_DATE` `BAD_ORDER` `BAD_INDEX` `UNKNOWN_FIELD` `GROUP_NOT_FOUND` `TASK_NOT_FOUND` `GROUP_NOT_EMPTY`(409) `INBOX_PROTECTED`(409) `TASK_DELETED`(409) `BAD_JSON` `SCHEMA_TOO_NEW`。
+错误码：`BAD_TITLE` `BAD_NAME` `BAD_STATUS` `MISSING_REASON` `BAD_DATE` `BAD_ORDER` `BAD_INDEX` `UNKNOWN_FIELD` `GROUP_NOT_FOUND` `TASK_NOT_FOUND` `GROUP_NOT_EMPTY`(409) `INBOX_PROTECTED`(409) `TASK_DELETED`(409) `BAD_JSON` `SCHEMA_TOO_NEW` `SYNC_DISABLED`(503) `CONFIRM_REQUIRED`(400) `BAD_KEY`(400) `REMOTE_NOT_FOUND`(404) `REMOTE_BAD_JSON`(502)
 
 ## 数据层方法（store.mjs）
 
@@ -85,14 +91,56 @@ const { ok, data, error } = await res.json();
 5. **时间只认本地 ISO**。`due_at` 仅接受 `YYYY-MM-DD` 与 `YYYY-MM-DDTHH:mm`，日期会做真实性校验（2 月 30 日直接拒）。其余时间字段由程序生成到秒。
 6. **收集箱**。加载时若被改名会强制恢复为「收集箱」。允许在分组顺序里拖动，但不允许改名、删除。
 
+## 云端备份（坚果云 WebDAV）
+
+本地永远是唯一权威数据源，云端只当"只发不读"的异地副本。当前只在推送，不自动回拉。
+
+**配置**：复制 `config.example.json` 为 `config.local.json` 并填凭据 —— 这个文件已在 `.gitignore` 里，不会进版本库。也可以用环境变量 `WEBDAV_URL` / `WEBDAV_USER` / `WEBDAV_PASS` 覆盖（优先级：命令行 > 环境变量 > 配置文件 > 默认值）。缺凭据时自动降级为只本地运行，服务照常启动。
+
+**云端目录**（`remoteRoot` 默认 `task-backup`）：
+
+```
+latest.json                       每次推送都覆盖，手机端只读这个
+latest.meta.json                  同一次推送的元信息（导出时间/设备/sha256/计数）
+hourly/2026_12_09____15.json      每天 6:00-23:00 每小时一份，保留最近 7 天
+mod/2026_12_09____15_56_15.json   每次本地修改一份，保留最新 100 份
+```
+
+两个目录都是扁平的，文件名就是时间：`年_月_日` + 4 个下划线 + `时`（修改快照再补 `_分_秒`）。固定宽度让字典序等于时间序，清理时不用解析 JSON，按文件名排就行。
+
+**触发**：`store` 的每次变更 → 防抖 2s → 推一份 `modify`；每小时槽位（每 30s 检查一次）→ 补推一份 `hour`；退出时再推一份。小时快照不靠"整点瞬间"，而是"这一小时的槽位还没推过就补"，所以电脑睡眠/定时器漂移不会漏。
+
+**恢复**（手动，不接业务）：
+
+```powershell
+# 先看一眼云端有什么
+curl.exe -s -u "$env:WEBDAV_USER:$env:WEBDAV_PASS" -X PROPFIND -H "Depth: 1" https://dav.jianguoyun.com/dav/task-backup/
+
+# 用最新快照覆盖本地（会先把当前数据备份成 tasks.json.before-restore-<时间>.json）
+curl.exe -s -X POST -H "content-type: application/json" `
+  --data-raw '{"confirm":"REPLACE_LOCAL"}' http://127.0.0.1:8787/api/sync/pull
+```
+
+也可以指定历史版本：`{"confirm":"REPLACE_LOCAL","key":"hourly/2026_12_09____15.json"}` 或 `{"confirm":"REPLACE_LOCAL","key":"mod/2026_12_09____15_56_15.json"}`。`key` 只允许 `.json`，禁止 `..` 和绝对路径。
+
+**单实例锁**：启动时先抢 `data/server.lock`，抢不到直接退出并打印占用者 pid，绝不两个进程同时写同一个 JSON。进程异常退出留下的锁，下次启动会自动识别"进程已不存在"并回收（只打一条 WARN）。
+
 ## 文件
 
 ```
 server/store.mjs   数据层（铁律全在这）
 server/api.mjs     HTTP 路由 + JSON 收发
 server/static.mjs  静态文件托管（只给前端发文件，不碰业务）
-server/index.mjs   启动入口（参数、组装、信号、优雅退出）
-server/test.mjs    20 个用例：铁律、操作语义、持久化、损坏恢复、HTTP
+server/index.mjs   启动入口（读配置 → 抢锁 → 开数据 → 起同步 → 监听 → 优雅退出）
+server/config.mjs  配置加载与脱敏（命令行 > 环境变量 > config.local.json > 默认）
+server/lock.mjs    单实例锁（pid + 心跳 + 陈旧回收）
+server/webdav.mjs  WebDAV 客户端（Basic Auth、原子替换、PROPFIND 解析）
+server/sync.mjs    快照调度（小时槽位、时间戳命名、按文件名滚动清理、灾难恢复）
+server/test.mjs    27 个用例：铁律、操作语义、持久化、损坏恢复、HTTP、锁、同步
 data/tasks.json    运行时生成，首次启动自动建库
+data/sync-state.json  同步状态（小时槽位、修改快照计数），丢了只会让清理时机重算
+config.example.json   配置模板（可提交）
+config.local.json     本地凭据（已 gitignore，勿提交）
 web/               前端（见 web/README.md）
 ```
+

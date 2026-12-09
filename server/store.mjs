@@ -807,6 +807,41 @@ export function createStore(options = {}) {
     return issues;
   }
 
+  /**
+   * 灾难恢复：用外部快照整体替换内存数据。
+   * 顺序很重要：先 normalize（可能因 schema 过新而抛错，此时不动任何数据），
+   * 再备份当前文件，最后替换 + 落盘。
+   * 返回 { backup, warnings, stats }，backup 是恢复前本地数据的文件名。
+   */
+  function replaceAll(raw) {
+    ensureLoaded();
+    const warnings = [];
+    const normalized = normalizeLoaded(raw, warnings);
+
+    const backup = `${filePath}.before-restore-${Date.now()}.json`;
+    try {
+      if (fs.existsSync(filePath)) fs.copyFileSync(filePath, backup);
+    } catch { /* 备份失败不应阻断恢复，但要能继续 */ }
+
+    data.schema_version = normalized.schema_version;
+    data.groups = normalized.groups;
+    data.tasks = normalized.tasks;
+    runtime.warnings = warnings;
+
+    touch('restore');
+    flush();
+
+    return {
+      backup: path.basename(backup),
+      warnings: warnings.map((w) => ({ ...w })),
+      stats: {
+        groups: data.groups.length,
+        tasks: data.tasks.length,
+        alive: data.tasks.filter((t) => !t.deleted_at).length,
+      },
+    };
+  }
+
   function close() {
     if (runtime.timer) { clearTimeout(runtime.timer); runtime.timer = null; }
     flush();
@@ -849,6 +884,7 @@ export function createStore(options = {}) {
     reorderTasks,
 
     validate,
+    replaceAll,
   };
 
   load();
