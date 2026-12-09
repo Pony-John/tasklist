@@ -3,7 +3,7 @@
  *
  * 云端目录布局（remoteRoot 默认 task-backup），两层目录都是扁平的：
  *   latest.json                       每次推送都覆盖：手机端只读这一个
- *   latest.meta.json                  同一时刻的元信息：exported_at / sha256 / 设备 / 计数
+ *   latest.meta.json                  同一时刻的元信息：sha256 / prev_sha256 / bytes / 设备 / 计数
  *   hourly/2026_12_09____15.json      6:00-23:00 每小时一份，保留最近 keepDays 天
  *   mod/2026_12_09____15_28_37.json   每次本地修改一份，保留最新 modKeep 份
  *
@@ -11,17 +11,21 @@
  * 清理时不用解析 JSON，直接按文件名排即可。日期与小时之间用 4 个下划线，是为了让
  * "日"和"时"在视觉上分开，一眼能扫到小时。
  *
- * 两个关键取舍：
+ * 三个关键取舍：
  * 1) 用"小时槽位"而不是"整点瞬间"触发。电脑睡眠、定时器漂移都会错过整点，
  *    槽位模式下只要这一小时内跑过一次 tick 就会补上，最多晚 30 秒，永不漏。
  * 2) 滚动靠"清理过期文件"，不靠"同名覆盖"：小时快照按文件名前缀的日期判断是否过期；
- *    修改快照按文件名排序删最旧的。这样目录扁平，也不需要在文件名里塞序号。
+ *    修改快照按文件名排序删最旧的。
+ * 3) 一致性靠"读时校验"，不靠"写时加锁"：WebDAV 没有事务，latest.json 与
+ *    latest.meta.json 是两次独立 PUT。所以 meta 里带 sha256 + prev_sha256 + bytes，
+ *    pull / verify 时用 sha256 自校验，不一致就重读一次（写入窗口只有几十毫秒）。
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import { NULL_LOGGER } from './log.mjs';
 
 const pad2 = (n) => String(n).padStart(2, '0');
 
@@ -66,6 +70,18 @@ function randomDevice() {
   try { return os.hostname(); } catch { return 'unknown-device'; }
 }
 
+/** 兼容旧的"传一个函数当日志"的调用方式 */
+function toLogger(input) {
+  if (typeof input !== 'function') return input ?? NULL_LOGGER;
+  return {
+    debug() {},
+    info: (message, data) => input(data ? `${message} ${JSON.stringify(data)}` : message),
+    warn: (message, data) => input(`[WARN] ${message}${data ? ` ${JSON.stringify(data)}` : ''}`),
+    error: (message, data) => input(`[ERROR] ${message}${data ? ` ${JSON.stringify(data)}` : ''}`),
+    isEnabled: (name) => name !== 'debug',
+  };
+}
+
 /**
  * @param {object} options
  * @param {object} options.store        createStore 的实例
@@ -73,7 +89,7 @@ function randomDevice() {
  * @param {object} options.client       createWebDAVClient 的实例（测试可注入内存假客户端）
  * @param {string} options.stateFile    游标持久化路径
  * @param {()=>Date} [options.now]
- * @param {(msg:string)=>void} [options.log]
+ * @param {object|((msg:string)=>void)} [options.log] logger 或旧的函数式日志
  * @param {string} [options.device]
  */
 export function createSync(options = {}) {
@@ -81,7 +97,7 @@ export function createSync(options = {}) {
   if (!store || !config || !client) throw new Error('createSync 需要 store / config / client');
   const stateFile = path.resolve(options.stateFile ?? config.stateFile ?? 'data/sync-state.json');
   const now = typeof options.now === 'function' ? options.now : () => new Date();
-  const log = typeof options.log === 'function' ? options.log : () => {};
+  const log = toLogger(options.log);
   const device = options.device ?? randomDevice();
   const root = config.remoteRoot;
   const keepDays = config.keepDays;
@@ -99,6 +115,7 @@ export function createSync(options = {}) {
     lastPushAt: null,
     lastReason: null,
     lastSha256: null,
+    lastBytes: null,
     lastError: null,
     hourRetryAt: 0,
     pushing: false,
@@ -125,6 +142,7 @@ export function createSync(options = {}) {
         state.lastPushAt = typeof raw.lastPushAt === 'string' ? raw.lastPushAt : null;
         state.lastReason = typeof raw.lastReason === 'string' ? raw.lastReason : null;
         state.lastSha256 = typeof raw.lastSha256 === 'string' ? raw.lastSha256 : null;
+        state.lastBytes = Number.isInteger(raw.lastBytes) ? raw.lastBytes : null;
       }
     } catch {
       // 计数丢失只影响"什么时候开始清理"，不影响数据安全，重置即可
@@ -141,6 +159,7 @@ export function createSync(options = {}) {
       lastPushAt: state.lastPushAt,
       lastReason: state.lastReason,
       lastSha256: state.lastSha256,
+      lastBytes: state.lastBytes,
     }, null, 2)}\n`;
     try {
       fs.mkdirSync(path.dirname(stateFile), { recursive: true });
@@ -148,7 +167,7 @@ export function createSync(options = {}) {
       fs.writeFileSync(tmp, payload, 'utf8');
       fs.renameSync(tmp, stateFile);
     } catch (error) {
-      log(`游标写入失败（不影响数据）：${error.message}`);
+      log.warn('状态文件写入失败（不影响数据）', { message: error.message, stateFile });
     }
   }
 
@@ -181,6 +200,7 @@ export function createSync(options = {}) {
     if (state.pushing) {
       // 已经在推：把这次请求合并进去，避免两次整份覆盖交错
       state.queued = state.queued === 'hour' || reason === 'hour' ? 'hour' : 'modify';
+      log.debug('推送进行中，本次合并', { reason, queued: state.queued });
       return { ok: false, skipped: 'busy' };
     }
     state.pushing = true;
@@ -189,8 +209,17 @@ export function createSync(options = {}) {
       await ensureRoot();
 
       const text = `${JSON.stringify(store.snapshot(), null, 2)}\n`;
+      const bytes = Buffer.byteLength(text, 'utf8');
       const digest = sha256(text);
-      const meta = { ...buildMeta(reason), sha256: digest };
+
+      // meta 带三样东西：本份 sha256、上一份 sha256、字节数。
+      // 读者据此能判断"这份数据是不是 meta 说的那份"，也能追溯上一版。
+      const meta = {
+        ...buildMeta(reason),
+        sha256: digest,
+        prev_sha256: state.lastSha256,
+        bytes,
+      };
       const metaText = `${JSON.stringify(meta, null, 2)}\n`;
 
       // 1) 最新快照 + 元信息（手机端只读这两个）
@@ -210,13 +239,28 @@ export function createSync(options = {}) {
       state.lastPushAt = now().toISOString();
       state.lastReason = reason;
       state.lastSha256 = digest;
+      state.lastBytes = bytes;
       state.lastError = null;
       state.counters.pushOk += 1;
       if (reason === 'hour') state.lastHourSlot = `${dayKey(now())}/${hourOfDay(now())}`;
       saveState();
 
-      log(`推送成功（${reason}，${meta.counts.groups} 组 / ${meta.counts.tasks} 任务，${Date.now() - startedAt}ms，sha ${digest.slice(0, 8)}）`);
-      return { ok: true, reason, at: state.lastPushAt, sha256: digest, durationMs: Date.now() - startedAt };
+      log.info('推送成功', {
+        reason,
+        groups: meta.counts.groups,
+        tasks: meta.counts.tasks,
+        bytes,
+        ms: Date.now() - startedAt,
+        sha: digest.slice(0, 8),
+      });
+      return {
+        ok: true,
+        reason,
+        at: state.lastPushAt,
+        sha256: digest,
+        bytes,
+        durationMs: Date.now() - startedAt,
+      };
     } catch (error) {
       state.lastError = {
         at: now().toISOString(),
@@ -228,7 +272,12 @@ export function createSync(options = {}) {
         // 失败后 5 分钟内不反复重试，避免把限流打满
         state.hourRetryAt = Date.now() + 5 * 60 * 1000;
       }
-      log(`推送失败（${reason}）：${state.lastError.code} ${state.lastError.message}`);
+      log.error('推送失败', {
+        reason,
+        code: state.lastError.code,
+        message: state.lastError.message,
+        ms: Date.now() - startedAt,
+      });
       return { ok: false, reason, error: state.lastError };
     } finally {
       state.pushing = false;
@@ -268,7 +317,7 @@ export function createSync(options = {}) {
 
   /**
    * 小时快照清理（每天一次）：文件名前缀就是日期（2026_12_09____15.json），
-   * 固定宽度 ⇒ 字典序 == 时间序，直接比字符串就能判断新旧，不必解析文件名以外的任何东西。
+   * 固定宽度 ⇒ 字典序 == 时间序，直接比字符串就能判断新旧。
    */
   async function pruneHourly() {
     const today = dayKey(now());
@@ -292,15 +341,15 @@ export function createSync(options = {}) {
             await client.del(`${root}/hourly/${name}`);
             removed += 1;
           } catch (error) {
-            log(`清理 ${name} 失败（保留待下次）：${error.message}`);
+            log.warn('清理过期小时快照失败（保留待下次）', { name, message: error.message });
           }
         }
       }
-      if (removed > 0) log(`清理过期小时快照 ${removed} 份（保留 ${keepDays} 天）`);
+      if (removed > 0) log.info('清理过期小时快照', { removed, keepDays, cutoff });
       state.lastPruneDay = today;
       saveState();
     } catch (error) {
-      log(`扫描小时快照目录失败（不影响推送）：${error.message}`);
+      log.warn('扫描小时快照目录失败（不影响推送）', { message: error.message });
     }
   }
 
@@ -319,6 +368,7 @@ export function createSync(options = {}) {
         state.modCount = files.length;
         state.modPruneAt = files.length + 20;
         saveState();
+        log.debug('修改快照未超限，无需清理', { files: files.length, modKeep });
         return { removed: 0, kept: files.length };
       }
 
@@ -330,20 +380,92 @@ export function createSync(options = {}) {
           await client.del(`${root}/mod/${name}`);
           removed += 1;
         } catch (error) {
-          log(`清理 ${name} 失败（保留待下次）：${error.message}`);
+          log.warn('清理旧修改快照失败（保留待下次）', { name, message: error.message });
         }
       }
       state.modCount = files.length - removed;
       state.modPruneAt = state.modCount + 20;
       saveState();
-      if (removed > 0) log(`清理旧修改快照 ${removed} 份（保留 ${modKeep} 份）`);
+      if (removed > 0) log.info('清理旧修改快照', { removed, kept: state.modCount, modKeep });
       return { removed, kept: state.modCount };
     } catch (error) {
-      log(`扫描修改快照目录失败（不影响推送）：${error.message}`);
+      log.warn('扫描修改快照目录失败（不影响推送）', { message: error.message });
       // 失败了也要往后推阈值，否则每次推送都会重试一次 PROPFIND
       state.modPruneAt = state.modCount + 20;
       return { removed: 0, error: error.message };
     }
+  }
+
+  // ---------------------------------------------------------------- 云端读取（含校验）
+
+  function normalizeKey(key) {
+    const remoteKey = String(key ?? 'latest.json').trim() || 'latest.json';
+    if (remoteKey.includes('..') || remoteKey.startsWith('/')) {
+      throw Object.assign(new Error('备份键不合法：不允许绝对路径或 ..'), { code: 'BAD_KEY', status: 400 });
+    }
+    if (!remoteKey.endsWith('.json')) {
+      throw Object.assign(new Error('备份键必须指向 .json 文件'), { code: 'BAD_KEY', status: 400 });
+    }
+    return remoteKey;
+  }
+
+  async function readRemoteText(remoteKey) {
+    const text = await client.get(`${root}/${remoteKey}`);
+    if (text === null) {
+      throw Object.assign(new Error(`云端不存在这份备份：${remoteKey}`), { code: 'REMOTE_NOT_FOUND', status: 404 });
+    }
+    return text;
+  }
+
+  /** meta 只描述 latest.json；读不到或坏掉都返回 null（校验降级为"跳过"） */
+  async function readMeta() {
+    try {
+      const text = await client.get(`${root}/latest.meta.json`);
+      if (!text) return null;
+      const parsed = JSON.parse(text);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 校验一份云端备份：能解析、字节数与 sha256 和 meta 对得上。
+   * 不推送、不改本地，纯读。给手机端和"灾难恢复前的自检"用。
+   */
+  async function verify(key = 'latest.json') {
+    const remoteKey = normalizeKey(key);
+    const text = await readRemoteText(remoteKey);
+    const bytes = Buffer.byteLength(text, 'utf8');
+    const digest = sha256(text);
+
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw Object.assign(new Error(`云端备份不是合法 JSON：${remoteKey}`), { code: 'REMOTE_BAD_JSON', status: 502 });
+    }
+
+    const meta = remoteKey === 'latest.json' ? await readMeta() : null;
+    const result = {
+      key: remoteKey,
+      bytes,
+      sha256: digest,
+      metaSha256: meta?.sha256 ?? null,
+      metaBytes: meta?.bytes ?? null,
+      prevSha256: meta?.prev_sha256 ?? null,
+      exportedAt: meta?.exported_at ?? null,
+      match: meta?.sha256 ? meta.sha256 === digest : null,
+      bytesMatch: Number.isInteger(meta?.bytes) ? meta.bytes === bytes : null,
+      schemaVersion: parsed?.schema_version ?? null,
+      counts: {
+        groups: Array.isArray(parsed?.groups) ? parsed.groups.length : 0,
+        tasks: Array.isArray(parsed?.tasks) ? parsed.tasks.length : 0,
+        alive: Array.isArray(parsed?.tasks) ? parsed.tasks.filter((task) => !task.deleted_at).length : 0,
+      },
+    };
+    log.info('云端备份校验', { key: remoteKey, bytes, match: result.match, tasks: result.counts.tasks });
+    return result;
   }
 
   // ---------------------------------------------------------------- 拉取（灾难恢复）
@@ -352,21 +474,33 @@ export function createSync(options = {}) {
    * 从云端取一份快照并替换本地数据。
    * 默认取 latest.json；也允许指定 hourly/... 或 mod/....json。
    * 替换前会把当前本地数据备份成 tasks.before-restore-<时间>.json。
+   *
+   * 一致性：拉 latest 时会比对 meta 里的 sha256；对不上说明正好撞上写入窗口，
+   * 重读一次（几十毫秒），仍对不上就拒绝覆盖本地，交给人来判断。
    */
   async function pull(key = 'latest.json') {
-    const remoteKey = String(key ?? 'latest.json').trim() || 'latest.json';
-    if (remoteKey.includes('..') || remoteKey.startsWith('/')) {
-      throw Object.assign(new Error('备份键不合法：不允许绝对路径或 ..'), { code: 'BAD_KEY', status: 400 });
-    }
-    if (!remoteKey.endsWith('.json')) {
-      throw Object.assign(new Error('备份键必须指向 .json 文件'), { code: 'BAD_KEY', status: 400 });
-    }
+    const remoteKey = normalizeKey(key);
 
     state.suppress = true;
     try {
-      const text = await client.get(`${root}/${remoteKey}`);
-      if (text === null) {
-        throw Object.assign(new Error(`云端不存在这份备份：${remoteKey}`), { code: 'REMOTE_NOT_FOUND', status: 404 });
+      let text = await readRemoteText(remoteKey);
+      let digest = sha256(text);
+
+      if (remoteKey === 'latest.json') {
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const meta = await readMeta();
+          if (!meta || typeof meta.sha256 !== 'string') break; // 没有 meta：跳过校验
+          if (meta.sha256 === digest) break;
+          if (attempt === 1) {
+            throw Object.assign(new Error('云端 latest 与 meta 的 sha256 始终不一致，已放弃覆盖本地'), {
+              code: 'INTEGRITY_MISMATCH',
+              status: 502,
+            });
+          }
+          log.warn('latest 与 meta 不一致，重读一次', { expected: meta.sha256.slice(0, 8), actual: digest.slice(0, 8) });
+          text = await readRemoteText(remoteKey);
+          digest = sha256(text);
+        }
       }
 
       let raw;
@@ -377,20 +511,31 @@ export function createSync(options = {}) {
       }
 
       const result = store.replaceAll(raw);
+      // replaceAll 是同步的（touch + flush 都在同一个调用栈里完成），
+      // 所以这里可以确定性地收尾，不需要"等 100ms 再解除 suppress"。
+      try { store.flush?.(); } catch { /* 已落盘过，重复调用无害 */ }
       saveState();
-      log(`已从云端恢复（${remoteKey}）：${result.stats.groups} 组 / ${result.stats.tasks} 任务，旧数据备份为 ${result.backup}`);
+
+      log.warn('已从云端恢复', {
+        key: remoteKey,
+        groups: result.stats.groups,
+        tasks: result.stats.tasks,
+        backup: result.backup,
+        sha: digest.slice(0, 8),
+      });
+
       return {
         key: remoteKey,
         bytes: Buffer.byteLength(text, 'utf8'),
-        sha256: sha256(text),
+        sha256: digest,
         backup: result.backup,
         warnings: result.warnings,
         stats: result.stats,
       };
     } finally {
-      // 让 replaceAll 触发的 onChange 被 suppress 吞掉，再解除
+      // 丢弃恢复期间攒下的待推送，然后立刻恢复订阅——时序确定，不依赖定时器
       if (state.timer) { clearTimeout(state.timer); state.timer = null; }
-      setTimeout(() => { state.suppress = false; }, 100);
+      state.suppress = false;
     }
   }
 
@@ -406,7 +551,13 @@ export function createSync(options = {}) {
     tick(); // 启动即补当前小时槽位（如果窗口内且没推过）
     state.ticker = setInterval(tick, 30_000);
     if (typeof state.ticker.unref === 'function') state.ticker.unref();
-    log(`已启动：窗口 ${from}:00-${to}:00，保留 ${keepDays} 天 / ${modKeep} 份，远程目录 ${root}`);
+    log.info('同步已启动', {
+      window: `${from}:00-${to}:00`,
+      keepDays,
+      modKeep,
+      remoteRoot: root,
+      lastSha: state.lastSha256 ? state.lastSha256.slice(0, 8) : null,
+    });
   }
 
   async function stop(options = {}) {
@@ -417,14 +568,20 @@ export function createSync(options = {}) {
     if (typeof unsubscribe === 'function') { unsubscribe(); unsubscribe = null; }
 
     if (options.finalPush && !state.pushing && !state.suppress) {
+      let timer = null;
       try {
         await Promise.race([
           push('modify'),
-          new Promise((resolve) => setTimeout(resolve, 5000)),
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, 5000);
+            if (typeof timer.unref === 'function') timer.unref();
+          }),
         ]);
-      } catch { /* 退出阶段尽力而为 */ }
+      } catch { /* 退出阶段尽力而为 */ } finally {
+        if (timer) clearTimeout(timer);
+      }
     }
-    log('已停止');
+    log.info('同步已停止', { finalPush: Boolean(options.finalPush) });
   }
 
   function status() {
@@ -445,6 +602,7 @@ export function createSync(options = {}) {
         pushAt: state.lastPushAt,
         reason: state.lastReason,
         sha256: state.lastSha256,
+        bytes: state.lastBytes,
         error: state.lastError,
       },
       runtime: { pushing: state.pushing, queued: state.queued, suppressed: state.suppress },
@@ -460,6 +618,7 @@ export function createSync(options = {}) {
     schedulePush,
     tick,
     pull,
+    verify,
     pruneHourly,
     pruneMod,
     status,

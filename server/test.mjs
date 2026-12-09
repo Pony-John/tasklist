@@ -14,6 +14,7 @@ import { createStore, StoreError, INBOX_ID, localISO, normalizeDueAt } from './s
 import { createServer } from './api.mjs';
 import { acquireLock, LockError } from './lock.mjs';
 import { createSync } from './sync.mjs';
+import { createLogger } from './log.mjs';
 
 /** 造一个临时库：时钟每次调用 +1s，保证时间戳与 ID 可预测地递增 */
 function workspace(options = {}) {
@@ -726,3 +727,184 @@ test('HTTP /api/sync：未接同步模块时返回 503', async () => {
     ws.dispose();
   }
 });
+
+// ---------------------------------------------------------------- 日志
+
+test('log：分级过滤、作用域、敏感字段打码、文件落地', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasklog-'));
+  const fixed = new Date(2026, 11, 9, 15, 30, 12, 345);
+  const log = createLogger({ level: 'info', dir, file: 'test', keepDays: 7, console: false, now: () => fixed });
+  const lines = [];
+  log.addSink((line) => lines.push(line));
+  const child = log.child('sync');
+  try {
+    child.debug('这条不该出现', { a: 1 });
+    child.info('这条要出现', { tasks: 3, password: 'super-secret', token: 'abc' });
+    child.error('出错了', { error: new Error('boom'), code: 'X' });
+    await log.flush();
+
+    const files = fs.readdirSync(dir);
+    assert.equal(files.length, 1, `应只生成一个日志文件，实际 ${files.join(',')}`);
+    const text = fs.readFileSync(path.join(dir, files[0]), 'utf8');
+
+    assert.equal(text.includes('这条不该出现'), false, 'debug 在 info 阈值下不应落盘');
+    assert.equal(text.includes('这条要出现'), true);
+    assert.equal(text.includes('tasks=3'), true);
+    assert.equal(text.includes('super-secret'), false, '密码明文绝不能出现在日志里');
+    assert.equal(text.includes('password=***'), true);
+    assert.equal(text.includes('token=***'), true);
+    assert.equal(text.includes('[sync]'), true, '子作用域应带在行首');
+    assert.equal(text.includes('2026-12-09 15:30:12.345'), true, '时间戳应是本地时间');
+    assert.equal(lines.length, 2, 'addSink 应收到 info/error 两条');
+    assert.equal(child.isEnabled('debug'), false);
+    child.setLevel('debug');
+    assert.equal(child.isEnabled('debug'), true);
+  } finally {
+    log.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------- 云端校验
+
+test('sync：meta 带 sha256/bytes/prev_sha256，verify 能识别被改过的备份', async () => {
+  const ws = workspace();
+  const client = memoryClient();
+  const sync = createSync({
+    store: ws.store,
+    config: SYNC_COPY,
+    client,
+    stateFile: path.join(ws.dir, 'sync-state.json'),
+    now: () => new Date(2026, 11, 9, 12, 0, 0),
+  });
+  try {
+    ws.store.createTask({ title: '云端校验用任务' });
+    await sync.push('hour');
+    const meta1 = JSON.parse(client.files.get('task-backup/latest.meta.json'));
+    assert.equal(typeof meta1.sha256, 'string');
+    assert.equal(meta1.sha256.length, 64);
+    assert.equal(meta1.bytes, Buffer.byteLength(client.files.get('task-backup/latest.json'), 'utf8'));
+    assert.equal(meta1.prev_sha256, null, '第一份没有上一份');
+
+    const good = await sync.verify();
+    assert.equal(good.match, true);
+    assert.equal(good.bytesMatch, true);
+    assert.equal(good.prevSha256, null);
+    assert.ok(good.counts.tasks > 0);
+
+    await sync.push('modify');
+    const meta2 = JSON.parse(client.files.get('task-backup/latest.meta.json'));
+    assert.equal(meta2.prev_sha256, meta1.sha256, '第二份应记录上一份的 sha256');
+
+    // 篡改 meta 里的 sha256，模拟"半截写 / 内容被改"
+    meta2.sha256 = 'deadbeef'.repeat(8);
+    client.files.set('task-backup/latest.meta.json', JSON.stringify(meta2));
+    const bad = await sync.verify();
+    assert.equal(bad.match, false, 'sha256 对不上必须报不匹配');
+    assert.equal(bad.bytesMatch, true, '字节数没变，只是内容被动过');
+  } finally {
+    await sync.stop({ finalPush: false });
+    ws.dispose();
+  }
+});
+
+test('sync.pull：meta 不一致时拒绝覆盖本地，且 suppress 立即解除', async () => {
+  const ws = workspace();
+  const client = memoryClient();
+  const sync = createSync({
+    store: ws.store,
+    config: SYNC_COPY,
+    client,
+    stateFile: path.join(ws.dir, 'sync-state.json'),
+    now: () => new Date(2026, 11, 9, 12, 0, 0),
+  });
+  try {
+    await sync.push('hour');
+    const before = ws.store.listTasks().length;
+
+    const meta = JSON.parse(client.files.get('task-backup/latest.meta.json'));
+    meta.sha256 = 'ffffffff'.repeat(8);
+    client.files.set('task-backup/latest.meta.json', JSON.stringify(meta));
+
+    ws.store.createTask({ title: '本地改动' });
+    const afterLocal = ws.store.listTasks().length;
+    assert.equal(afterLocal, before + 1);
+
+    await assert.rejects(
+      () => sync.pull('latest.json'),
+      (error) => error.code === 'INTEGRITY_MISMATCH' && error.status === 502,
+    );
+    assert.equal(ws.store.listTasks().length, afterLocal, '校验失败时本地数据不得被替换');
+    assert.equal(sync.status().runtime.suppressed, false, '失败路径也必须立刻解除 suppress');
+  } finally {
+    await sync.stop({ finalPush: false });
+    ws.dispose();
+  }
+});
+
+test('sync.pull：成功后 suppress 同步解除，不用等 100ms', async () => {
+  const ws = workspace();
+  const client = memoryClient();
+  const sync = createSync({
+    store: ws.store,
+    config: SYNC_COPY,
+    client,
+    stateFile: path.join(ws.dir, 'sync-state.json'),
+    now: () => new Date(2026, 11, 9, 12, 0, 0),
+  });
+  try {
+    ws.store.createTask({ title: '云端已有任务' });
+    await sync.push('hour');
+    ws.store.createTask({ title: '本地新增' });
+    const result = await sync.pull();
+    assert.equal(result.stats.tasks > 0, true);
+    assert.equal(sync.status().runtime.suppressed, false, 'pull 返回时 suppress 应已确定解除');
+  } finally {
+    await sync.stop({ finalPush: false });
+    ws.dispose();
+  }
+});
+
+test('HTTP /api/sync/verify：无同步模块 503，有同步模块返回校验结果', async () => {
+  const ws = workspace();
+  const client = memoryClient();
+  const sync = createSync({
+    store: ws.store,
+    config: SYNC_COPY,
+    client,
+    stateFile: path.join(ws.dir, 'sync-state.json'),
+    now: () => new Date(2026, 11, 9, 12, 0, 0),
+  });
+  await sync.push('hour');
+
+  const bare = createServer(ws.store);
+  await new Promise((resolve) => bare.listen(0, '127.0.0.1', resolve));
+  let base = `http://127.0.0.1:${bare.address().port}/api`;
+  try {
+    const off = await fetch(`${base}/sync/verify`);
+    assert.equal(off.status, 503);
+  } finally {
+    bare.close();
+  }
+
+  const server = createServer(ws.store, { sync });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  base = `http://127.0.0.1:${server.address().port}/api`;
+  try {
+    const response = await fetch(`${base}/sync/verify`);
+    assert.equal(response.status, 200);
+    const payload = await response.json();
+    assert.equal(payload.ok, true);
+    assert.equal(payload.data.match, true);
+    assert.equal(payload.data.key, 'latest.json');
+
+    const byKey = await (await fetch(`${base}/sync/verify?key=../x.json`)).json();
+    assert.equal(byKey.ok, false);
+    assert.equal(byKey.error.code, 'BAD_KEY');
+  } finally {
+    await sync.stop({ finalPush: false });
+    server.close();
+    ws.dispose();
+  }
+});
+

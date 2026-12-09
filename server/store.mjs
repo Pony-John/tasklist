@@ -14,6 +14,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomInt } from 'node:crypto';
+import { NULL_LOGGER } from './log.mjs';
 
 export const SCHEMA_VERSION = 1;
 export const INBOX_ID = '0';
@@ -130,6 +131,7 @@ export function createStore(options = {}) {
     ? options.autosaveMs
     : 200;
   const clock = typeof options.clock === 'function' ? options.clock : () => new Date();
+  const log = options.log ?? NULL_LOGGER;
 
   const data = { schema_version: SCHEMA_VERSION, groups: [], tasks: [] };
   const listeners = new Set();
@@ -169,6 +171,20 @@ export function createStore(options = {}) {
 
     // 首次运行 / 文件损坏后重建，立即落盘
     if (!existed || raw === null) flush();
+
+    if (log.isEnabled('debug')) {
+      log.debug('数据已加载', {
+        file: path.basename(filePath),
+        existed,
+        groups: data.groups.length,
+        tasks: data.tasks.length,
+      });
+    }
+    for (const warning of runtime.warnings) {
+      if (warning.level === 'error') log.error(`加载修复 ${warning.code}`, { message: warning.message, ref: warning.ref });
+      else log.warn(`加载修复 ${warning.code}`, { message: warning.message, ref: warning.ref });
+    }
+
     return { warnings: runtime.warnings.map((w) => ({ ...w })) };
   }
 
@@ -396,10 +412,16 @@ export function createStore(options = {}) {
     }
     runtime.dirty = false;
     runtime.lastSaveAt = new Date().toISOString();
+    if (log.isEnabled('debug')) {
+      log.debug('数据落盘', { file: path.basename(filePath), bytes: Buffer.byteLength(payload, 'utf8') });
+    }
   }
 
   function touch(kind) {
     runtime.dirty = true;
+    if (log.isEnabled('debug')) {
+      log.debug('数据变更', { kind: kind ?? 'unknown', groups: data.groups.length, tasks: data.tasks.length });
+    }
     if (autosaveMs === 0) {
       flush();
     } else {
@@ -830,6 +852,12 @@ export function createStore(options = {}) {
 
     touch('restore');
     flush();
+
+    log.warn('整体替换本地数据（灾难恢复）', {
+      backup: path.basename(backup),
+      tasks: data.tasks.length,
+      alive: data.tasks.filter((t) => !t.deleted_at).length,
+    });
 
     return {
       backup: path.basename(backup),

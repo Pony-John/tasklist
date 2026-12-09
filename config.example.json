@@ -21,5 +21,12 @@
     "debounceMs": 2000,
     "timeoutMs": 20000,
     "pushOnExit": true
+  },
+  "log": {
+    "level": "info",
+    "dir": "data/logs",
+    "file": "server",
+    "keepDays": 14,
+    "console": true
   }
 }

@@ -64,6 +64,7 @@ function parseHrefs(xml, baseUrl) {
 export function createWebDAVClient(options = {}) {
   const base = String(options.url ?? '').replace(/\/+$/, '');
   if (!/^https?:\/\//i.test(base)) throw new WebDAVError('BAD_URL', `WebDAV 地址不合法：${base}`);
+  const log = options.log ?? { debug() {}, info() {}, warn() {}, error() {}, isEnabled: () => false };
   const username = String(options.username ?? '');
   const password = String(options.password ?? '');
   const timeoutMs = Number.isInteger(options.timeoutMs) ? options.timeoutMs : 20000;
@@ -84,16 +85,22 @@ export function createWebDAVClient(options = {}) {
     } catch {
       signal = undefined;
     }
+    const startedAt = Date.now();
     try {
-      return await fetchImpl(toUrl(remotePath), {
+      const response = await fetchImpl(toUrl(remotePath), {
         method,
         headers,
         body: extra.body,
         signal,
       });
+      if (log.isEnabled('debug')) {
+        log.debug('WebDAV 请求', { method, path: remotePath, status: response.status, ms: Date.now() - startedAt });
+      }
+      return response;
     } catch (error) {
       // 超时 / DNS / TLS 失败统一成可读错误
       const reason = error?.name === 'TimeoutError' ? `请求超时（${timeoutMs}ms）` : (error?.message ?? '网络错误');
+      log.error('WebDAV 请求失败', { method, path: remotePath, cause: error?.name ?? 'Error', message: reason, ms: Date.now() - startedAt });
       throw new WebDAVError('NETWORK', `${method} ${remotePath} 失败：${reason}`, 0, remotePath);
     }
   }

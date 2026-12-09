@@ -4,17 +4,20 @@
  *   node server/index.mjs                              # 默认 127.0.0.1:8787，数据 data/tasks.json
  *   node server/index.mjs --port 9000                  # 换端口
  *   node server/index.mjs --data D:\foo.json           # 换数据文件
- *   node server/index.mjs --sync 1                     # 强制开启云端备份（凭据从 config.local.json 读）
+ *   node server/index.mjs --sync 0                     # 临时关闭云端备份
+ *   node server/index.mjs --sync 1                     # 强制开启云端备份
+ *   node server/index.mjs --log debug                  # 临时把日志开到最详细
  *   node server/index.mjs --config D:\my-config.json   # 换配置文件
  *
  * 启动顺序（不要调换）：
- *   读配置 → 取得实例锁 → 打开数据文件 → 启动同步 → 监听端口
+ *   建日志 → 读配置 → 取得实例锁 → 打开数据文件 → 启动同步 → 监听端口
  * 锁必须在打开数据文件之前，否则两个进程已经同时改了内存才发现，就晚了。
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createLogger } from './log.mjs';
 import { createStore } from './store.mjs';
 import { createServer } from './api.mjs';
 import { serveStatic } from './static.mjs';
@@ -29,8 +32,21 @@ const root = path.resolve(here, '..');
 const config = loadConfig({ root, argv: process.argv.slice(2) });
 const { server: serverCfg, sync: syncCfg } = config;
 
+// ---------------------------------------------------------------- 0. 日志
+
+const log = createLogger({
+  level: config.log.level,
+  dir: config.log.dir,
+  file: config.log.file,
+  keepDays: config.log.keepDays,
+  console: config.log.console,
+});
+const boot = log.child('boot');
+
+boot.info('启动', { pid: process.pid, node: process.version, root, level: config.log.level, file: log.file() });
+
 for (const warning of config.warnings) {
-  console.log(`[WARN ] 配置：${warning}`);
+  boot.warn('配置提示', { message: warning });
 }
 
 // ---------------------------------------------------------------- 1. 实例锁
@@ -41,10 +57,16 @@ if (serverCfg.singleInstance) {
     lock = acquireLock({
       lockPath: serverCfg.lockFile,
       staleMs: serverCfg.lockStaleMs,
-      onWarn: (message) => console.log(`[WARN ] ${message}`),
+      log: log.child('lock'),
     });
   } catch (error) {
     if (error instanceof LockError) {
+      boot.error('启动被拒绝：实例锁被占用', {
+        pid: error.info?.pid ?? null,
+        startedAt: error.info?.started_at ?? null,
+        heartbeat: error.info?.heartbeat_at ?? null,
+        code: error.code,
+      });
       console.error('');
       console.error(`启动被拒绝：${error.message}`);
       if (error.info) {
@@ -53,6 +75,7 @@ if (serverCfg.singleInstance) {
       console.error('如果确认没有其他实例在运行，删除下面这个文件后重试：');
       console.error(`  ${serverCfg.lockFile}`);
       console.error('');
+      await log.flush();
       process.exit(1);
     }
     throw error;
@@ -63,16 +86,18 @@ if (serverCfg.singleInstance) {
 
 let store;
 try {
-  store = createStore({ file: serverCfg.dataFile });
+  store = createStore({ file: serverCfg.dataFile, log: log.child('store') });
 } catch (error) {
+  boot.error('数据文件无法读取', { code: error.code ?? null, message: error.message });
   if (lock) lock.release();
   console.error(`数据文件无法读取：${error.code ?? ''} ${error.message}`);
+  await log.flush();
   process.exit(1);
 }
 
 for (const warning of store.warnings()) {
-  const tag = warning.level === 'error' ? 'ERROR' : 'WARN ';
-  console.log(`[${tag}] ${warning.code}: ${warning.message}`);
+  const tag = warning.level === 'error' ? 'error' : 'warn';
+  boot[tag](`数据修复 ${warning.code}`, { message: warning.message, ref: warning.ref });
 }
 
 // ---------------------------------------------------------------- 3. 云端同步
@@ -84,13 +109,14 @@ if (syncCfg.enabled) {
     username: syncCfg.username,
     password: syncCfg.password,
     timeoutMs: syncCfg.timeoutMs,
+    log: log.child('webdav'),
   });
   sync = createSync({
     store,
     config: syncCfg,
     client,
     stateFile: syncCfg.stateFile,
-    log: (message) => console.log(`[SYNC ] ${message}`),
+    log: log.child('sync'),
   });
   sync.start();
 }
@@ -103,11 +129,24 @@ const hasWeb = fs.existsSync(path.join(webDir, 'index.html'));
 const server = createServer(store, {
   fallback: hasWeb ? serveStatic(webDir) : null,
   sync,
+  log,
 });
 
 server.listen(serverCfg.port, serverCfg.host, () => {
   const stats = store.stats();
   const brief = describeConfig(config);
+
+  boot.info('服务已就绪', {
+    url: `http://${serverCfg.host}:${serverCfg.port}/`,
+    api: `http://${serverCfg.host}:${serverCfg.port}/api/health`,
+    data: store.file,
+    groups: stats.groups,
+    tasks: stats.tasks,
+    alive: stats.alive,
+    lock: serverCfg.singleInstance ? serverCfg.lockFile : null,
+    sync: syncCfg.enabled ? `${brief.sync.url} ${brief.sync.remoteRoot}` : 'off',
+  });
+
   console.log('');
   console.log('极简任务清单 · 服务已启动');
   console.log(`  数据文件  ${store.file}`);
@@ -120,6 +159,7 @@ server.listen(serverCfg.port, serverCfg.host, () => {
   } else {
     console.log('  云端备份  已关闭（仅本地运行）');
   }
+  console.log(`  日志      ${brief.log.level} → ${log.file() ?? '（仅控制台）'}`);
   console.log('');
 });
 
@@ -130,16 +170,20 @@ let closing = false;
 async function shutdown(signal) {
   if (closing) return;
   closing = true;
-  console.log(`\n收到 ${signal}，正在收尾…`);
+  boot.info('开始收尾', { signal });
 
   try {
     if (sync) await sync.stop({ finalPush: syncCfg.pushOnExit });
   } catch (error) {
-    console.error(`停止同步时出错（忽略）：${error.message}`);
+    boot.error('停止同步时出错（忽略）', { message: error.message });
   }
   try { server.close(); } catch { /* 已关闭 */ }
   try { store.close(); } catch { /* 已关闭 */ }
   if (lock) lock.release();
+
+  boot.info('已退出', { signal });
+  await log.flush();
+  log.close();
   process.exit(0);
 }
 
@@ -149,9 +193,10 @@ process.on('beforeExit', () => {
   if (closing) return;
   try { store.flush(); } catch { /* ignore */ }
   if (lock) lock.release();
+  void log.flush();
 });
 
 // 一次推送失败/一个坏 Promise 不应该把整个服务带走
 process.on('unhandledRejection', (reason) => {
-  console.error(`[ERROR] 未处理的 Promise 拒绝：${reason?.stack ?? reason}`);
+  log.error('未处理的 Promise 拒绝', { reason, stack: reason?.stack });
 });

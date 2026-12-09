@@ -67,6 +67,11 @@ export function acquireLock(options = {}) {
   const isAlive = typeof options.isAlive === 'function' ? options.isAlive : defaultIsAlive;
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
   const onWarn = typeof options.onWarn === 'function' ? options.onWarn : () => {};
+  const log = options.log ?? { debug() {}, info() {}, warn() {}, error() {}, isEnabled: () => false };
+  const warn = (message, data) => {
+    onWarn(message);
+    log.warn(message, data);
+  };
 
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
 
@@ -95,7 +100,7 @@ export function acquireLock(options = {}) {
 
       // 1) 文件存在但内容不可读（半截写）：当作陈旧锁回收
       if (!held) {
-        onWarn(`锁文件无法解析（pid 未知），按陈旧锁回收：${lockPath}`);
+        warn(`锁文件无法解析（pid 未知），按陈旧锁回收：${lockPath}`, { lockPath });
         try { fs.unlinkSync(lockPath); } catch { /* 可能已被别的进程删掉 */ }
         continue;
       }
@@ -120,7 +125,11 @@ export function acquireLock(options = {}) {
 
       // 4) 进程已死，或活着但心跳过期 → 回收
       const reason = isAlive(held.pid) ? '心跳超时' : '进程已不存在';
-      onWarn(`回收陈旧锁：pid=${held.pid ?? '?'}（${reason}），锁文件：${lockPath}`);
+      warn(`回收陈旧锁：pid=${held.pid ?? '?'}（${reason}），锁文件：${lockPath}`, {
+        pid: held.pid ?? null,
+        reason,
+        lockPath,
+      });
       try { fs.unlinkSync(lockPath); } catch { /* 竞争失败则下一轮重试 */ }
     }
   }
@@ -128,6 +137,8 @@ export function acquireLock(options = {}) {
   if (!created) {
     throw new LockError('LOCK_CONFLICT', '无法取得实例锁（多进程争抢中），请稍后重试', lastHeld);
   }
+
+  log.debug('已取得实例锁', { pid, lockPath });
 
   // 心跳：先写临时文件再 rename，避免读到半截 JSON
   const heartbeat = setInterval(() => {
@@ -150,6 +161,7 @@ export function acquireLock(options = {}) {
       const held = readLockFile(lockPath);
       if (held && held.pid === pid) fs.unlinkSync(lockPath);
     } catch { /* 退出阶段，尽力而为 */ }
+    log.debug('已释放实例锁', { pid, lockPath });
   };
 
   return { release, info: () => readLockFile(lockPath), lockPath };

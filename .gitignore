@@ -8,6 +8,9 @@ data/*.json
 # 实例锁（运行时产生）
 data/server.lock
 
+# 运行日志（按天轮转，体积会持续增长）
+data/logs/
+
 # 临时与损坏备份
 .tmp/
 *.tmp

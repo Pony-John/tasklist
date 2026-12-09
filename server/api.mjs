@@ -9,6 +9,7 @@
 
 import http from 'node:http';
 import { StoreError } from './store.mjs';
+import { NULL_LOGGER } from './log.mjs';
 
 const MAX_BODY = 1_000_000;
 
@@ -22,13 +23,13 @@ function corsHeaders() {
 }
 
 function send(res, status, payload) {
-    const body = JSON.stringify(payload);
-    res.writeHead(status, {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
     ...corsHeaders(),
   });
-    res.end(body);
+  res.end(body);
 }
 
 function readBody(req) {
@@ -65,11 +66,23 @@ export function createServer(store, options = {}) {
   const prefix = (options.prefix ?? '/api').replace(/\/+$/, '');
   const fallback = typeof options.fallback === 'function' ? options.fallback : null;
   const sync = options.sync ?? null;
+  const log = (options.log ?? NULL_LOGGER).child('api');
 
   const server = http.createServer((req, res) => {
+    const startedAt = Date.now();
+    const method = req.method ?? 'GET';
+    const pathname = (req.url ?? '/').split('?')[0];
+
+    // 只在 debug 级才组装这条记录，info 及以上不产生任何额外开销
+    res.on('finish', () => {
+      if (!log.isEnabled('debug')) return;
+      log.debug('请求完成', { method, path: pathname, status: res.statusCode, ms: Date.now() - startedAt });
+    });
+
     route(req, res).catch((error) => {
       const status = error instanceof StoreError ? error.status : 500;
       const code = error instanceof StoreError ? error.code : 'INTERNAL';
+      log.error('接口出错', { method, path: pathname, code, message: error?.message ?? '服务器内部错误' });
       send(res, status, {
         ok: false,
         error: { code, message: error?.message ?? '服务器内部错误' },
@@ -111,6 +124,17 @@ export function createServer(store, options = {}) {
         return send(res, 503, { ok: false, error: { code: 'SYNC_DISABLED', message: '云端同步未启用（缺少配置或凭据）' } });
       }
       return ok(sync.status());
+    }
+    if (method === 'GET' && routePath === '/sync/verify') {
+      if (!sync) {
+        return send(res, 503, { ok: false, error: { code: 'SYNC_DISABLED', message: '云端同步未启用（缺少配置或凭据）' } });
+      }
+      const key = url.searchParams.get('key') || 'latest.json';
+      try {
+        return ok(await sync.verify(key));
+      } catch (error) {
+        throw new StoreError(error.code ?? 'SYNC_VERIFY_FAILED', error.message ?? '云端备份校验失败', error.status ?? 502);
+      }
     }
     if (method === 'GET' && routePath === '/groups') return ok(store.listGroups());
     if (method === 'GET' && routePath === '/tasks') {

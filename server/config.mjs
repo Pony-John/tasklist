@@ -29,6 +29,14 @@ export const DEFAULT_SYNC = Object.freeze({
   pushOnExit: true,
 });
 
+export const DEFAULT_LOG = Object.freeze({
+  level: 'info',
+  dir: 'data/logs',
+  file: 'server',
+  keepDays: 14,
+  console: true,
+});
+
 export const DEFAULT_SERVER = Object.freeze({
   host: '127.0.0.1',
   port: 8787,
@@ -194,6 +202,26 @@ export function loadConfig(options = {}) {
     }
   }
 
+  // ---- log ----
+  const fileLog = isPlainObject(fileConfig.log) ? fileConfig.log : {};
+  const rawLevel = readText(
+    readFlag(argv, 'log') ?? env.TASK_LOG_LEVEL ?? fileLog.level,
+    DEFAULT_LOG.level,
+  ).toLowerCase();
+  const level = Object.keys({ debug: 1, info: 1, warn: 1, error: 1, silent: 1 }).includes(rawLevel)
+    ? rawLevel
+    : DEFAULT_LOG.level;
+  if (rawLevel !== level) {
+    warnings.push(`log.level=${rawLevel} 不在 debug/info/warn/error/silent 之内，已使用默认 ${DEFAULT_LOG.level}`);
+  }
+  const log = {
+    level,
+    dir: readText(fileLog.dir, DEFAULT_LOG.dir),
+    file: readText(fileLog.file, DEFAULT_LOG.file),
+    keepDays: readInt(fileLog.keepDays, 0, 365, DEFAULT_LOG.keepDays, 'log.keepDays', warnings),
+    console: readBool(fileLog.console, DEFAULT_LOG.console),
+  };
+
   const resolved = {
     root,
     configFile,
@@ -204,6 +232,7 @@ export function loadConfig(options = {}) {
       lockFile: path.resolve(root, server.lockFile),
     },
     sync: { ...sync, stateFile: path.resolve(root, server.syncStateFile) },
+    log: { ...log, dir: path.resolve(root, log.dir) },
     warnings,
   };
 
@@ -212,9 +241,10 @@ export function loadConfig(options = {}) {
 
 /** 可安全写进日志/接口的配置摘要（不含密码） */
 export function describeConfig(config) {
-  const { sync, server } = config;
+  const { sync, server, log } = config;
   return {
     server: { host: server.host, port: server.port, dataFile: server.dataFile, lockFile: server.lockFile },
+    log: { level: log.level, dir: log.dir, keepDays: log.keepDays, console: log.console },
     sync: {
       enabled: sync.enabled,
       url: sync.url,
