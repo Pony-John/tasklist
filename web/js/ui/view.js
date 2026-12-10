@@ -22,17 +22,46 @@ export function render({ state }) {
   for (const group of groups) board.append(cardEl(state, group));
 }
 
+// ---------------------------------------------------------------- 帽子色号
+
+const TONE_COUNT = 8;     // 色板总数，对应 tokens.css 的 --hat-1..8
+const AUTO_TONE_MAX = 6;  // 没存色号时只用前 6 色（最稳的一组，暗色下也都好看）
+
+/** 稳定哈希：同一个 group_id 永远算出同一个数，拖动、重排都不会换色 */
+function autoTone(id) {
+  let hash = 0;
+  for (let i = 0; i < id.length; i += 1) hash = (hash * 31 + id.charCodeAt(i)) % 1009;
+  return (hash % AUTO_TONE_MAX) + 1;
+}
+
+/**
+ * 色号来自数据（group.style.tone），不是显示顺序。
+ * 没存色号（null）才退回按 group_id 取色——保证"颜色跟着分组走"。
+ */
+function toneOf(group) {
+  const stored = group.style?.tone;
+  if (Number.isInteger(stored) && stored >= 1 && stored <= TONE_COUNT) return String(stored);
+  return String(autoTone(group.group_id));
+}
+
 // ---------------------------------------------------------------- 卡片
 
 function cardEl(state, group) {
+  const tone = toneOf(group);
   const counts = countsOf(state, group.group_id);
   const tasks = tasksOf(state, group.group_id);
   const deleted = deletedTasksOf(state, group.group_id);
+  const lastAt = lastActivityOf(tasks);
 
   const head = el('header', { class: 'card__head' }, [
     el('div', { class: 'card__heading' }, [
       el('h2', { class: 'card__title', text: group.name, title: group.name }),
-      el('span', { class: 'card__meta', text: metaLine(counts) }),
+      el('div', { class: 'card__meta' }, [
+        el('span', { class: 'card__stats', text: metaLine(counts) }),
+        lastAt
+          ? el('span', { class: 'card__date', text: formatDue(lastAt), title: '该分组最近一次有变化的时间' })
+          : null,
+      ]),
     ]),
     el('div', { class: 'card__tools' }, [
       el('button', {
@@ -65,18 +94,24 @@ function cardEl(state, group) {
       : el('ul', { class: 'task-list' }, tasks.map((task) => taskRow(task))),
   ]);
 
+  // 空备注也渲染一行占位，让所有卡片的"帽子 + 备注"总高度一致
+  const note = group.note
+    ? el('p', { class: 'card__note', text: group.note, title: group.note })
+    : el('p', { class: 'card__note card__note--empty', text: '备注信息' });
+
   return el(
     'article',
     {
       class: 'card',
       'data-group-id': group.group_id,
+      'data-tone': tone,
       draggable: 'true',
       'data-drag-kind': 'group',
       title: '拖动卡片可调整分组顺序',
     },
     [
       head,
-      group.note ? el('p', { class: 'card__note', text: group.note }) : null,
+      note,
       list,
       deleted.length > 0 ? trashEl(deleted) : null,
       el('footer', { class: 'card__foot' }, [
@@ -92,11 +127,22 @@ function cardEl(state, group) {
   );
 }
 
+/** 分组最近一次变动的日期：取组内任务 created_at / completed_at 的最大值 */
+function lastActivityOf(tasks) {
+  let best = null;
+  for (const task of tasks) {
+    for (const stamp of [task.created_at, task.completed_at]) {
+      if (typeof stamp === 'string' && (best === null || stamp > best)) best = stamp;
+    }
+  }
+  return best === null ? null : best.slice(0, 10);
+}
+
 function metaLine(counts) {
   const parts = [];
   if (counts.open > 0) parts.push(`${counts.open} 待办`);
-  if (counts.suspended > 0) parts.push(`${counts.suspended} 挂起`);
   if (counts.done > 0) parts.push(`${counts.done} 完成`);
+  if (counts.suspended > 0) parts.push(`${counts.suspended} 挂起`);
   return parts.length > 0 ? parts.join(' · ') : '空分组';
 }
 

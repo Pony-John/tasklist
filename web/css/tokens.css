@@ -4,23 +4,42 @@
    这个文件是外观的唯一源头。想换配色、字号、间距、圆角、阴影：
    只改这里，或新增一个 [data-theme="xxx"] 块，别去碰组件样式。
    组件样式里不允许出现具体颜色值，只允许 var(--xxx)。
+
+   本版主题的三条原则（视觉传达基础）：
+   1) 层级靠"字号 + 字重 + 颜色深浅"三件事同时成立，不靠装饰线；
+      每加一种视觉差异，读者就要多解析一次，所以全站只用四级字号。
+   2) 容器靠"表面色 + 描边 + 极轻阴影"分层，不用重投影；
+      阴影只负责把卡片从画布上抬起来 1 毫米，不营造浮空感。
+   3) 颜色只承担"识别"职责（分组帽子），不承担"强调"职责；
+      强调一律交给字重和留白，这样换主题时不会满屏花。
    ============================================================ */
 
 :root {
   color-scheme: light;
 
-  /* 字体 */
+  /* ---------- 字体 ---------- */
   --font-sans: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
   --font-mono: ui-monospace, "Cascadia Code", Consolas, monospace;
 
-  /* 字号 */
-  --text-xs: 12px;
-  --text-sm: 13px;
-  --text-md: 14px;
-  --text-lg: 17px;
-  --text-xl: 20px;
+  /* ---------- 字号阶梯（约 1.25 倍，只用四级正文层次） ---------- */
+  --text-2xs: 11px;   /* 微标签：日期、计数单位 */
+  --text-xs: 12px;    /* 辅助信息：任务备注、挂起原因 */
+  --text-sm: 13px;    /* 次级正文：按钮、空态 */
+  --text-md: 14px;    /* 正文：任务标题 */
+  --text-lg: 17px;    /* 一级标题：分组名 */
+  --text-xl: 21px;    /* 页面标题 */
 
-  /* 间距（4 的倍数，改一处全站跟着变） */
+  /* ---------- 字重 ---------- */
+  --fw-normal: 400;
+  --fw-medium: 500;
+  --fw-semibold: 600;
+  --fw-bold: 700;
+
+  /* ---------- 行高 ---------- */
+  --lh-tight: 1.25;
+  --lh-body: 1.55;
+
+  /* ---------- 间距（4 的倍数，改一处全站跟着变） ---------- */
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
@@ -28,91 +47,227 @@
   --space-5: 24px;
   --space-6: 32px;
 
-  /* 尺寸 */
-  --topbar-h: 48px;
+  /* ---------- 尺寸 ---------- */
+  --topbar-h: 52px;
   --sidebar-w: 248px;
   --radius-1: 4px;
-  --radius-2: 6px;
+  --radius-2: 8px;
+  --radius-3: 14px;
   --radius-pill: 999px;
 
-  /* 颜色：语义命名，不写 "red/blue" 这种实现名 */
-  --bg: #ffffff;
-  --bg-subtle: #f6f7f9;
-  --bg-hover: #eceef1;
-  --bg-active: #e4e7eb;
+  /* 可点区域：视觉 36px，热区不小于 36px（手指/鼠标都好点） */
+  --hit: 36px;
 
-  --fg: #1d2125;
-  --fg-muted: #5f6673;
-  --fg-faint: #9aa1ab;
+  /* ---------- 表面 ---------- */
+  --bg-canvas: #eef1f5;
+  --bg: #ffffff;
+  --bg-subtle: #f4f6f9;
+  --bg-hover: #e9edf3;
+  --bg-active: #dfe5ec;
+  --bg-glass: rgba(255, 255, 255, 0.78);
+  --glass-blur: blur(12px) saturate(150%);
+
+  /* ---------- 文字（三级灰阶，越往后越轻） ---------- */
+  --fg: #1b1f26;
+  --fg-muted: #5b6472;
+  --fg-faint: #949cab;
   --fg-inverse: #ffffff;
 
-  --line: #e2e5ea;
-  --line-strong: #cbd0d8;
+  /* ---------- 描边 ---------- */
+  --line: #e2e7ee;
+  --line-strong: #c8d0da;
 
-  --accent: #2f6feb;
+  /* ---------- 主色 ---------- */
+  --accent: #3558db;
   --accent-fg: #ffffff;
-  --accent-soft: #e8f0fe;
+  --accent-soft: #e6ecfc;
 
-  --warn: #9a5b00;
-  --warn-soft: #fff3dd;
-  --warn-line: #f0d9a8;
+  /* ---------- 状态色 ---------- */
+  --warn: #8c5200;
+  --warn-soft: #fdf0dd;
+  --warn-line: #f0d9b1;
 
-  --danger: #b42318;
-  --danger-soft: #fdecea;
+  --danger: #ad2118;
+  --danger-soft: #fdeae8;
 
-  --shadow-1: 0 1px 2px rgba(15, 23, 42, 0.06);
-  --shadow-2: 0 8px 24px rgba(15, 23, 42, 0.12);
+  /* ---------- 阴影：只抬 1 毫米，不做浮空 ---------- */
+  --shadow-1: 0 1px 2px rgba(16, 24, 40, 0.05);
+  --shadow-card: 0 1px 2px rgba(16, 24, 40, 0.06), 0 10px 24px -18px rgba(16, 24, 40, 0.45);
+  --shadow-2: 0 12px 32px -8px rgba(16, 24, 40, 0.22);
+
+  /* ---------- 分组"帽子"色板 ----------
+     8 组：冷 / 暖 / 青绿 / 玫瑰 / 紫 / 橄榄 / 青 / 灰，低饱和。
+     bg 做底、ink 写字（对比度够 4.5:1 以上）、line 收边。
+     色号存在数据里（group.style.tone），不是按显示顺序临时算的：
+     拖动分组、改排序都不会让颜色跑到别的分组头上。
+     没存色号（tone = null）时分，前端按 group_id 做稳定哈希取 1..6，同一分组永远同色。 */
+  --hat-1-bg: #e6eefb;
+  --hat-1-ink: #1d3a72;
+  --hat-1-line: #c6d6f0;
+
+  --hat-2-bg: #fdf0dd;
+  --hat-2-ink: #6f4508;
+  --hat-2-line: #f0dcbc;
+
+  --hat-3-bg: #ddf2ea;
+  --hat-3-ink: #14564a;
+  --hat-3-line: #bfe3d8;
+
+  --hat-4-bg: #fde9ed;
+  --hat-4-ink: #81283f;
+  --hat-4-line: #f2ccd5;
+
+  --hat-5-bg: #ece8fc;
+  --hat-5-ink: #463286;
+  --hat-5-line: #d6cdf2;
+
+  --hat-6-bg: #f1efe0;
+  --hat-6-ink: #524a17;
+  --hat-6-line: #ded9bd;
+
+  --hat-7-bg: #e3f2f7;
+  --hat-7-ink: #14485c;
+  --hat-7-line: #c0e0ea;
+
+  --hat-8-bg: #eceff4;
+  --hat-8-ink: #38414f;
+  --hat-8-line: #d8dee7;
+
+  /* 帽子上的按钮底纹：LC 主题是白纱，暗色主题是淡白光 */
+  --tone-veil: rgba(255, 255, 255, 0.55);
+
+  /* 排序动画：快起慢停，模拟"手里拿着卡片"的短促惯性 */
+  --motion-sort: 220ms;
+  --ease-sort: cubic-bezier(0.2, 0.9, 0.3, 1);
 
   /* 已完成任务的弱化程度：改成 1 就不弱化 */
-  --done-opacity: 0.52;
+  --done-opacity: 0.55;
 
   /* 列表密度：紧凑时用 --space-1 */
   --row-pad-y: var(--space-2);
 }
 
-/* 暗色主题：只覆盖颜色，间距字号不动 */
+/* ============================================================
+   帽子色号 → 语义变量
+   ------------------------------------------------------------
+   任何元素加 data-tone="1..8" 就能拿到 --tone-bg / --tone-ink / --tone-line。
+   组件只写 var(--tone-*)，永远不知道具体是哪种颜色。
+   ============================================================ */
+
+[data-tone="1"] { --tone-bg: var(--hat-1-bg); --tone-ink: var(--hat-1-ink); --tone-line: var(--hat-1-line); }
+[data-tone="2"] { --tone-bg: var(--hat-2-bg); --tone-ink: var(--hat-2-ink); --tone-line: var(--hat-2-line); }
+[data-tone="3"] { --tone-bg: var(--hat-3-bg); --tone-ink: var(--hat-3-ink); --tone-line: var(--hat-3-line); }
+[data-tone="4"] { --tone-bg: var(--hat-4-bg); --tone-ink: var(--hat-4-ink); --tone-line: var(--hat-4-line); }
+[data-tone="5"] { --tone-bg: var(--hat-5-bg); --tone-ink: var(--hat-5-ink); --tone-line: var(--hat-5-line); }
+[data-tone="6"] { --tone-bg: var(--hat-6-bg); --tone-ink: var(--hat-6-ink); --tone-line: var(--hat-6-line); }
+[data-tone="7"] { --tone-bg: var(--hat-7-bg); --tone-ink: var(--hat-7-ink); --tone-line: var(--hat-7-line); }
+[data-tone="8"] { --tone-bg: var(--hat-8-bg); --tone-ink: var(--hat-8-ink); --tone-line: var(--hat-8-line); }
+
+/* 没指定色号的容器从 :root 继承一套中性兜底，组件永远不用判空 */
+:root {
+  --tone-bg: var(--hat-1-bg);
+  --tone-ink: var(--hat-1-ink);
+  --tone-line: var(--hat-1-line);
+}
+
+/* ============================================================
+   暗色主题：只覆盖颜色，间距与字号阶梯完全不动
+   ============================================================ */
+
 [data-theme="dark"] {
   color-scheme: dark;
 
-  --bg: #16181c;
-  --bg-subtle: #1c1f24;
-  --bg-hover: #23272e;
-  --bg-active: #2b3038;
+  --bg-canvas: #0f1115;
+  --bg: #171a20;
+  --bg-subtle: #1d2129;
+  --bg-hover: #252a35;
+  --bg-active: #2d3340;
+  --bg-glass: rgba(23, 26, 32, 0.82);
 
-  --fg: #e8eaed;
-  --fg-muted: #a2a9b4;
-  --fg-faint: #6f7783;
-  --fg-inverse: #16181c;
+  --fg: #e7eaf0;
+  --fg-muted: #a4acba;
+  --fg-faint: #6f7887;
+  --fg-inverse: #0f1115;
 
-  --line: #2c313a;
-  --line-strong: #3b414c;
+  --line: #272c37;
+  --line-strong: #3a4150;
 
-  --accent: #6c9bff;
-  --accent-fg: #0f1217;
-  --accent-soft: #1e2a44;
+  --accent: #7d9dff;
+  --accent-fg: #0e1220;
+  --accent-soft: #1c2740;
 
   --warn: #e0a44a;
   --warn-soft: #33270f;
   --warn-line: #4a3a17;
 
-  --danger: #ff7b6b;
+  --danger: #ff8272;
   --danger-soft: #3a1c1a;
 
   --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
-  --shadow-2: 0 8px 24px rgba(0, 0, 0, 0.5);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.5), 0 14px 28px -20px rgba(0, 0, 0, 0.8);
+  --shadow-2: 0 16px 40px -10px rgba(0, 0, 0, 0.7);
+
+  /* 暗色下帽子反过来：深底、亮字，饱和度压低免得刺眼 */
+  --hat-1-bg: #1b2438;
+  --hat-1-ink: #b8cdf5;
+  --hat-1-line: #2b3a58;
+
+  --hat-2-bg: #322616;
+  --hat-2-ink: #f1cb8e;
+  --hat-2-line: #4a3a21;
+
+  --hat-3-bg: #143028;
+  --hat-3-ink: #93ddc4;
+  --hat-3-line: #21483c;
+
+  --hat-4-bg: #331d24;
+  --hat-4-ink: #f0a7b6;
+  --hat-4-line: #4b2a34;
+
+  --hat-5-bg: #241f3a;
+  --hat-5-ink: #c3b4f5;
+  --hat-5-line: #362e55;
+
+  --hat-6-bg: #2a2818;
+  --hat-6-ink: #ddd08a;
+  --hat-6-line: #413d26;
+
+  --hat-7-bg: #122b34;
+  --hat-7-ink: #8fd6e8;
+  --hat-7-line: #1d4350;
+
+  --hat-8-bg: #22262d;
+  --hat-8-ink: #c2c9d4;
+  --hat-8-line: #343a44;
+
+  --tone-veil: rgba(255, 255, 255, 0.10);
+
+  --done-opacity: 0.45;
 }
 
-/* 高对比（可选示范：同一套结构，换一组令牌即可） */
+/* ============================================================
+   高对比主题（可选示范：同一套结构，换一组令牌即可）
+   ============================================================ */
+
 [data-theme="contrast"] {
+  --bg-canvas: #ffffff;
   --bg: #ffffff;
   --bg-subtle: #ffffff;
   --bg-hover: #f0f0f0;
+  --bg-active: #e0e0e0;
+  --bg-glass: #ffffff;
+
   --fg: #000000;
-  --fg-muted: #333333;
-  --fg-faint: #555555;
+  --fg-muted: #2b2b2b;
+  --fg-faint: #4d4d4d;
+
   --line: #000000;
   --line-strong: #000000;
+
   --accent: #0000cc;
   --accent-soft: #e6e6ff;
+
+  --shadow-card: 0 0 0 1px #000000;
+
   --done-opacity: 0.75;
 }

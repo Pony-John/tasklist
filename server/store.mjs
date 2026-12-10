@@ -16,7 +16,7 @@ import path from 'node:path';
 import { randomInt } from 'node:crypto';
 import { NULL_LOGGER } from './log.mjs';
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 export const INBOX_ID = '0';
 export const STATUSES = Object.freeze(['normal', 'suspended', 'done']);
 
@@ -25,6 +25,15 @@ const DUE_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const DUE_DATETIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/;
 const STAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/;
 const ID_FORMAT = /^(?:0|\d{13}-[a-z0-9]{3,5})$/;
+
+// ---- 个性化展示（style）：分组/任务各挂一个对象，值域由数据层守死 ----
+// 当前只有 tone 真正参与渲染，其余是给后续前端留的位；先落结构，避免以后改数据结构。
+export const TONE_COUNT = 8;
+const GROUP_STYLE_KEYS = ['tone', 'accent', 'font_family', 'font_scale', 'icon', 'collapsed'];
+const TASK_STYLE_KEYS = ['tone', 'font_scale', 'pin'];
+const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
+const FONT_SCALE_MIN = 0.8;
+const FONT_SCALE_MAX = 1.5;
 
 export class StoreError extends Error {
   constructor(code, message, status = 400) {
@@ -80,6 +89,109 @@ function requiredText(value, field, code) {
   return trimmed;
 }
 
+// ---------------------------------------------------------------- style 值域
+
+function defaultGroupStyle() {
+  return { tone: null, accent: null, font_family: null, font_scale: 1, icon: null, collapsed: false };
+}
+
+function defaultTaskStyle() {
+  return { tone: null, font_scale: 1, pin: false };
+}
+
+function cloneGroup(group) {
+  return { ...group, style: { ...(group.style ?? {}) } };
+}
+
+function cloneTask(task) {
+  return { ...task, style: { ...(task.style ?? {}) } };
+}
+
+/** 写入路径：null 表示「自动」（交给前端按 ID 稳定取色） */
+function readTone(value) {
+  if (value === null || value === undefined) return null;
+  if (Number.isInteger(value) && value >= 1 && value <= TONE_COUNT) return value;
+  throw new StoreError('BAD_STYLE', `style.tone 只接受 null 或 1..${TONE_COUNT} 的整数`);
+}
+
+/** 预留：自定义主色，null = 用预设色板 */
+function readHex(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'string' && HEX_COLOR.test(value.trim())) return value.trim().toLowerCase();
+  throw new StoreError('BAD_STYLE', 'style.accent 只接受 #RRGGBB');
+}
+
+/** 预留：字号倍率，null 视同 1（跟随全局） */
+function readScale(value) {
+  if (value === null || value === undefined) return 1;
+  if (typeof value === 'number' && Number.isFinite(value) && value >= FONT_SCALE_MIN && value <= FONT_SCALE_MAX) {
+    return Math.round(value * 100) / 100;
+  }
+  throw new StoreError('BAD_STYLE', `style.font_scale 只接受 ${FONT_SCALE_MIN}..${FONT_SCALE_MAX} 的数字`);
+}
+
+/** 预留：短文本位（字体名、图标字符），空串归一为 null */
+function readStyleText(value, field, max) {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'string') throw new StoreError('BAD_STYLE', `style.${field} 必须是字符串或 null`);
+  const trimmed = value.trim();
+  if (trimmed === '') return null;
+  if (trimmed.length > max) throw new StoreError('BAD_STYLE', `style.${field} 最长 ${max} 个字符`);
+  return trimmed;
+}
+
+/** 预留：布尔开关（折叠、置顶），null 视同 false */
+function readFlag(value, field) {
+  if (value === null || value === undefined) return false;
+  if (typeof value === 'boolean') return value;
+  throw new StoreError('BAD_STYLE', `style.${field} 必须是布尔值`);
+}
+
+/**
+ * 写入路径：把 style 补丁校验成合法字段（未出现的字段不返回）。
+ * 未知键直接拒绝，避免拼错字段被静默丢弃。
+ */
+function readStylePatch(value, keys) {
+  if (!isPlainObject(value)) throw new StoreError('BAD_STYLE', 'style 必须是对象');
+  for (const key of Object.keys(value)) {
+    if (!keys.includes(key)) throw new StoreError('UNKNOWN_FIELD', `style 不支持字段：${key}`);
+  }
+  const out = {};
+  if ('tone' in value) out.tone = readTone(value.tone);
+  if ('accent' in value) out.accent = readHex(value.accent);
+  if ('font_family' in value) out.font_family = readStyleText(value.font_family, 'font_family', 40);
+  if ('font_scale' in value) out.font_scale = readScale(value.font_scale);
+  if ('icon' in value) out.icon = readStyleText(value.icon, 'icon', 16);
+  if ('collapsed' in value) out.collapsed = readFlag(value.collapsed, 'collapsed');
+  if ('pin' in value) out.pin = readFlag(value.pin, 'pin');
+  return out;
+}
+
+/**
+ * 读取修复路径：逐字段试写，坏字段回退默认值并记 warning，好字段保留。
+ * 复用 readStylePatch 的值域，读写只有一套规则。
+ */
+function salvageStyle(value, keys, defaults, note, label, ref) {
+  const style = defaults();
+  if (value === undefined || value === null) return style;
+  if (!isPlainObject(value)) {
+    note('warn', 'BAD_STYLE', `${label} 的 style 不是对象，已重置为默认值`, ref);
+    return style;
+  }
+  for (const key of Object.keys(value)) {
+    if (!keys.includes(key)) {
+      note('warn', 'BAD_STYLE_FIELD', `${label} 的 style 含未知字段 ${key}，已忽略`, ref);
+      continue;
+    }
+    try {
+      Object.assign(style, readStylePatch({ [key]: value[key] }, keys));
+    } catch (error) {
+      note('warn', 'BAD_STYLE', `${label} 的 style.${key} 非法（${error.message}），已用默认值`, ref);
+    }
+  }
+  return style;
+}
+
 /** due_at：null / YYYY-MM-DD / YYYY-MM-DDTHH:mm，其余一律拒绝 */
 export function normalizeDueAt(value) {
   if (value === undefined || value === null) return null;
@@ -115,7 +227,7 @@ function requireReason(value) {
 }
 
 function inboxGroup(sortIndex) {
-  return { group_id: INBOX_ID, name: '收集箱', sort_index: sortIndex, note: null };
+  return { group_id: INBOX_ID, name: '收集箱', sort_index: sortIndex, note: null, style: defaultGroupStyle() };
 }
 
 /**
@@ -214,7 +326,7 @@ export function createStore(options = {}) {
       );
     }
     if (version < SCHEMA_VERSION) {
-      note('warn', 'SCHEMA_OLD', `数据文件为 v${version}，已按 v${SCHEMA_VERSION} 结构读取（当前无迁移规则）`);
+      note('warn', 'SCHEMA_OLD', `数据文件为 v${version}，已按 v${SCHEMA_VERSION} 结构读取（缺失字段自动补默认值）`);
     }
 
     // ---- 分组 ----
@@ -252,6 +364,7 @@ export function createStore(options = {}) {
         name,
         sort_index: Number.isInteger(item.sort_index) ? item.sort_index : 0,
         note: salvageText(item.note),
+        style: salvageStyle(item.style, GROUP_STYLE_KEYS, defaultGroupStyle, note, `分组 ${id}`, { group_id: id }),
       });
     }
 
@@ -354,6 +467,7 @@ export function createStore(options = {}) {
         created_at: createdAt,
         completed_at: completedAt,
         deleted_at: deletedAt,
+        style: salvageStyle(item.style, TASK_STYLE_KEYS, defaultTaskStyle, note, `任务 ${id}`, { task_id: id }),
       });
     }
 
@@ -561,8 +675,8 @@ export function createStore(options = {}) {
   function snapshot() {
     return {
       schema_version: data.schema_version,
-      groups: data.groups.map((g) => ({ ...g })),
-      tasks: data.tasks.map((t) => ({ ...t })),
+      groups: data.groups.map(cloneGroup),
+      tasks: data.tasks.map(cloneTask),
     };
   }
 
@@ -570,30 +684,31 @@ export function createStore(options = {}) {
     ensureLoaded();
     return data.groups.slice()
       .sort((a, b) => a.sort_index - b.sort_index)
-      .map((g) => ({ ...g }));
+      .map(cloneGroup);
   }
 
   function getGroup(id) {
     ensureLoaded();
     const group = data.groups.find((g) => g.group_id === id);
-    return group ? { ...group } : null;
+    return group ? cloneGroup(group) : null;
   }
 
   function createGroup(input = {}) {
     ensureLoaded();
     if (!isPlainObject(input)) throw new StoreError('BAD_INPUT', '新建分组的参数必须是对象');
     for (const key of Object.keys(input)) {
-      if (!['name', 'note'].includes(key)) throw new StoreError('UNKNOWN_FIELD', `分组不支持字段：${key}`);
+      if (!['name', 'note', 'style'].includes(key)) throw new StoreError('UNKNOWN_FIELD', `分组不支持字段：${key}`);
     }
     const name = requiredText(input.name, 'name', 'BAD_NAME');
     const note = optionalText(input.note, 'note');
+    const style = { ...defaultGroupStyle(), ...readStylePatch(input.style ?? {}, GROUP_STYLE_KEYS) };
     const now = clock();
     const maxSort = data.groups.reduce((max, g) => Math.max(max, g.sort_index), 0);
-    const group = { group_id: nextId(now.getTime()), name, sort_index: maxSort + 1, note };
+    const group = { group_id: nextId(now.getTime()), name, sort_index: maxSort + 1, note, style };
     data.groups.push(group);
     normalizeGroupSort();
     touch('group:create');
-    return { ...group };
+    return cloneGroup(group);
   }
 
   function updateGroup(id, patch = {}) {
@@ -601,15 +716,17 @@ export function createStore(options = {}) {
     const group = requireGroup(id);
     if (!isPlainObject(patch)) throw new StoreError('BAD_INPUT', 'patch 必须是对象');
     for (const key of Object.keys(patch)) {
-      if (!['name', 'note'].includes(key)) throw new StoreError('UNKNOWN_FIELD', `分组不支持字段：${key}`);
+      if (!['name', 'note', 'style'].includes(key)) throw new StoreError('UNKNOWN_FIELD', `分组不支持字段：${key}`);
     }
     if ('name' in patch) {
       if (group.group_id === INBOX_ID) throw new StoreError('INBOX_PROTECTED', '收集箱不可改名', 409);
       group.name = requiredText(patch.name, 'name', 'BAD_NAME');
     }
     if ('note' in patch) group.note = optionalText(patch.note, 'note');
+    // style 做部分合并：前端只传改动的键，没传的保持原值
+    if ('style' in patch) group.style = { ...defaultGroupStyle(), ...group.style, ...readStylePatch(patch.style, GROUP_STYLE_KEYS) };
     touch('group:update');
-    return { ...group };
+    return cloneGroup(group);
   }
 
   function deleteGroup(id) {
@@ -658,20 +775,20 @@ export function createStore(options = {}) {
     if (!includeDeleted) rows = rows.filter((t) => t.deleted_at === null);
     return rows.slice()
       .sort((a, b) => a.sort_index - b.sort_index)
-      .map((t) => ({ ...t }));
+      .map(cloneTask);
   }
 
   function getTask(id) {
     ensureLoaded();
     const task = data.tasks.find((t) => t.task_id === id);
-    return task ? { ...task } : null;
+    return task ? cloneTask(task) : null;
   }
 
   function createTask(input = {}) {
     ensureLoaded();
     if (!isPlainObject(input)) throw new StoreError('BAD_INPUT', '新建任务的参数必须是对象');
     for (const key of Object.keys(input)) {
-      if (!['title', 'group_id', 'due_at', 'note'].includes(key)) {
+      if (!['title', 'group_id', 'due_at', 'note', 'style'].includes(key)) {
         throw new StoreError('UNKNOWN_FIELD', `任务不支持字段：${key}`);
       }
     }
@@ -680,6 +797,7 @@ export function createStore(options = {}) {
     const title = requiredText(input.title, 'title', 'BAD_TITLE');
     const dueAt = normalizeDueAt(input.due_at ?? null);
     const note = optionalText(input.note, 'note');
+    const style = { ...defaultTaskStyle(), ...readStylePatch(input.style ?? {}, TASK_STYLE_KEYS) };
     const now = clock();
     const maxSort = data.tasks
       .filter((t) => t.group_id === groupId)
@@ -697,10 +815,11 @@ export function createStore(options = {}) {
       created_at: localISO(now),
       completed_at: null,
       deleted_at: null,
+      style,
     };
     data.tasks.push(task);
     touch('task:create');
-    return { ...task };
+    return cloneTask(task);
   }
 
   function updateTask(id, patch = {}) {
@@ -708,7 +827,7 @@ export function createStore(options = {}) {
     const task = requireTask(id);
     if (!isPlainObject(patch)) throw new StoreError('BAD_INPUT', 'patch 必须是对象');
     for (const key of Object.keys(patch)) {
-      if (!['title', 'group_id', 'index', 'due_at', 'note', 'status', 'suspend_reason'].includes(key)) {
+      if (!['title', 'group_id', 'index', 'due_at', 'note', 'status', 'suspend_reason', 'style'].includes(key)) {
         throw new StoreError('UNKNOWN_FIELD', `任务不支持字段：${key}`);
       }
     }
@@ -716,6 +835,7 @@ export function createStore(options = {}) {
     if ('title' in patch) task.title = requiredText(patch.title, 'title', 'BAD_TITLE');
     if ('due_at' in patch) task.due_at = normalizeDueAt(patch.due_at);
     if ('note' in patch) task.note = optionalText(patch.note, 'note');
+    if ('style' in patch) task.style = { ...defaultTaskStyle(), ...task.style, ...readStylePatch(patch.style, TASK_STYLE_KEYS) };
     if ('status' in patch || 'suspend_reason' in patch) {
       const status = 'status' in patch ? patch.status : task.status;
       applyStatus(task, status, 'suspend_reason' in patch ? patch.suspend_reason : undefined);
@@ -726,7 +846,7 @@ export function createStore(options = {}) {
     }
 
     touch('task:update');
-    return { ...task };
+    return cloneTask(task);
   }
 
   function setStatus(id, status, reason) {
@@ -734,7 +854,7 @@ export function createStore(options = {}) {
     const task = requireTask(id);
     applyStatus(task, status, reason);
     touch('task:status');
-    return { ...task };
+    return cloneTask(task);
   }
 
   function suspendTask(id, reason) {
@@ -752,7 +872,7 @@ export function createStore(options = {}) {
       task.deleted_at = localISO(clock());
       touch('task:delete');
     }
-    return { ...task };
+    return cloneTask(task);
   }
 
   function restoreTask(id) {
@@ -762,7 +882,7 @@ export function createStore(options = {}) {
       task.deleted_at = null;
       touch('task:restore');
     }
-    return { ...task };
+    return cloneTask(task);
   }
 
   function moveTask(id, toGroupId, index) {
@@ -770,7 +890,7 @@ export function createStore(options = {}) {
     const task = requireTask(id);
     relocateTask(task, toGroupId, index);
     touch('task:move');
-    return { ...task };
+    return cloneTask(task);
   }
 
   function reorderTasks(groupId, ids) {
@@ -794,6 +914,22 @@ export function createStore(options = {}) {
       groupIds.add(group.group_id);
       if (group.sort_index !== index + 1) push('error', 'GROUP_SORT', `分组 ${group.group_id} 的 sort_index=${group.sort_index}，应为 ${index + 1}`, { group_id: group.group_id });
       if (!group.name) push('error', 'EMPTY_GROUP_NAME', `分组 ${group.group_id} 名称为空`, { group_id: group.group_id });
+      const gs = group.style;
+      if (!isPlainObject(gs)) push('error', 'BAD_STYLE', `分组 ${group.group_id} 缺少 style 对象`, { group_id: group.group_id });
+      else {
+        if (gs.tone !== null && !(Number.isInteger(gs.tone) && gs.tone >= 1 && gs.tone <= TONE_COUNT)) {
+          push('error', 'BAD_STYLE', `分组 ${group.group_id} 的 style.tone 非法：${String(gs.tone)}`, { group_id: group.group_id });
+        }
+        if (gs.accent !== null && !(typeof gs.accent === 'string' && HEX_COLOR.test(gs.accent))) {
+          push('error', 'BAD_STYLE', `分组 ${group.group_id} 的 style.accent 非法：${String(gs.accent)}`, { group_id: group.group_id });
+        }
+        if (!(typeof gs.font_scale === 'number' && gs.font_scale >= FONT_SCALE_MIN && gs.font_scale <= FONT_SCALE_MAX)) {
+          push('error', 'BAD_STYLE', `分组 ${group.group_id} 的 style.font_scale 非法：${String(gs.font_scale)}`, { group_id: group.group_id });
+        }
+        if (typeof gs.collapsed !== 'boolean') {
+          push('error', 'BAD_STYLE', `分组 ${group.group_id} 的 style.collapsed 非布尔值`, { group_id: group.group_id });
+        }
+      }
     });
     if (!groupIds.has(INBOX_ID)) push('error', 'INBOX_MISSING', '缺少收集箱分组');
     const inbox = data.groups.find((g) => g.group_id === INBOX_ID);
@@ -823,6 +959,19 @@ export function createStore(options = {}) {
       }
       for (const field of ['note', 'suspend_reason']) {
         if (task[field] !== null && typeof task[field] !== 'string') push('error', 'BAD_INPUT', `任务 ${task.task_id} 的 ${field} 不是字符串或 null`, { task_id: task.task_id });
+      }
+      const ts = task.style;
+      if (!isPlainObject(ts)) push('error', 'BAD_STYLE', `任务 ${task.task_id} 缺少 style 对象`, { task_id: task.task_id });
+      else {
+        if (ts.tone !== null && !(Number.isInteger(ts.tone) && ts.tone >= 1 && ts.tone <= TONE_COUNT)) {
+          push('error', 'BAD_STYLE', `任务 ${task.task_id} 的 style.tone 非法：${String(ts.tone)}`, { task_id: task.task_id });
+        }
+        if (!(typeof ts.font_scale === 'number' && ts.font_scale >= FONT_SCALE_MIN && ts.font_scale <= FONT_SCALE_MAX)) {
+          push('error', 'BAD_STYLE', `任务 ${task.task_id} 的 style.font_scale 非法：${String(ts.font_scale)}`, { task_id: task.task_id });
+        }
+        if (typeof ts.pin !== 'boolean') {
+          push('error', 'BAD_STYLE', `任务 ${task.task_id} 的 style.pin 非布尔值`, { task_id: task.task_id });
+        }
       }
     }
 

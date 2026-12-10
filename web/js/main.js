@@ -139,18 +139,36 @@ function onClick(event) {
 
 // ---------------------------------------------------------------- 分组流程
 
+/** 颜色选项：值直接对应数据里的 group.style.tone（'auto' = null，交给前端按 ID 取色） */
+const TONE_OPTIONS = [
+  { value: 'auto', label: '自动（按分组固定）' },
+  { value: '1', label: '蓝' },
+  { value: '2', label: '琥珀' },
+  { value: '3', label: '青绿' },
+  { value: '4', label: '玫瑰' },
+  { value: '5', label: '紫' },
+  { value: '6', label: '橄榄' },
+  { value: '7', label: '天青' },
+  { value: '8', label: '灰' },
+];
+
+function toneFromForm(value) {
+  return value === 'auto' ? null : Number(value);
+}
+
 async function newGroupFlow() {
   const values = await askForm({
     title: '新建分组',
     fields: [
       { name: 'name', label: '分组名', required: true, placeholder: '例如：健身' },
+      { name: 'tone', label: '帽子颜色', type: 'select', value: 'auto', options: TONE_OPTIONS },
       { name: 'note', label: '备注', type: 'textarea', placeholder: '可不填，鼠标悬停分组时显示' },
     ],
     submitText: '创建',
   });
   if (!values) return;
 
-  await actions.createGroup(values.name, values.note || null);
+  await actions.createGroup(values.name, values.note || null, { tone: toneFromForm(values.tone) });
   toast('已创建分组');
 }
 
@@ -159,9 +177,10 @@ async function editGroupFlow(id) {
   if (!group) return;
 
   const isInbox = group.group_id === '0';
+  const currentTone = group.style?.tone ?? null;
   const values = await askForm({
     title: `分组设置「${group.name}」`,
-    description: isInbox ? '收集箱名称固定，只能改备注。' : '',
+    description: isInbox ? '收集箱名称固定，只能改备注与颜色。' : '',
     fields: [
       {
         name: 'name',
@@ -170,6 +189,13 @@ async function editGroupFlow(id) {
         required: !isInbox,
         disabled: isInbox,
       },
+      {
+        name: 'tone',
+        label: '帽子颜色',
+        type: 'select',
+        value: currentTone === null ? 'auto' : String(currentTone),
+        options: TONE_OPTIONS,
+      },
       { name: 'note', label: '备注', type: 'textarea', value: group.note ?? '' },
     ],
   });
@@ -177,6 +203,9 @@ async function editGroupFlow(id) {
 
   const patch = { note: values.note || null };
   if (!isInbox) patch.name = values.name;
+  const nextTone = toneFromForm(values.tone);
+  // 只在真的改了才写，避免一次无意义落盘
+  if (nextTone !== currentTone) patch.style = { tone: nextTone };
 
   await actions.updateGroup(group.group_id, patch);
   toast('已保存');

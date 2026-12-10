@@ -13,7 +13,7 @@ node server/index.mjs --sync 0        # 临时关闭云端备份，只本地跑
 node server/index.mjs --sync 1        # 强制开启云端备份（覆盖配置里的 enabled）
 node server/index.mjs --config D:\c.json # 换配置文件
 node server/index.mjs --log debug     # 临时把日志开到最详细
-node --test server/test.mjs           # 33 个用例
+node --test server/test.mjs           # 37 个用例
 ```
 
 同一个地址就是前端页面：浏览器打开 `http://127.0.0.1:8787/`。接口在 `/api/*`，其余路径由 `static.mjs` 托管 `web/` 目录。
@@ -55,13 +55,13 @@ const { ok, data, error } = await res.json();
 | GET | `/api/state` | 全量快照（启动时读一次） |
 | GET | `/api/validate` | 全量体检，返回问题列表 |
 | GET | `/api/groups` | 分组列表（按 sort_index） |
-| POST | `/api/groups` | `{name, note?}` |
-| PATCH | `/api/groups/:id` | `{name?, note?}` |
+| POST | `/api/groups` | `{name, note?, style?}` |
+| PATCH | `/api/groups/:id` | `{name?, note?, style?}`（style 部分合并） |
 | DELETE | `/api/groups/:id` | 非空 409；收集箱 409 |
 | PUT | `/api/groups/order` | `{ids: [...]}` 必须含全部分组 |
 | GET | `/api/tasks?group_id=&include_deleted=1` | 任务列表 |
-| POST | `/api/tasks` | `{title, group_id?, due_at?, note?}` |
-| PATCH | `/api/tasks/:id` | `{title?, group_id?, index?, due_at?, note?, status?, suspend_reason?}` |
+| POST | `/api/tasks` | `{title, group_id?, due_at?, note?, style?}` |
+| PATCH | `/api/tasks/:id` | `{title?, group_id?, index?, due_at?, note?, status?, suspend_reason?, style?}` |
 | DELETE | `/api/tasks/:id` | 软删除 |
 | POST | `/api/tasks/:id/restore` | 撤销软删除 |
 | PUT | `/api/tasks/:id/status` | `{status, suspend_reason?}` |
@@ -72,15 +72,76 @@ const { ok, data, error } = await res.json();
 | POST | `/api/sync/push` | 立即推一份，`{reason: "hour"\|"modify"}` |
 | POST | `/api/sync/pull` | **灾难恢复**：拉云端覆盖本地，必须 `{confirm:"REPLACE_LOCAL"}` |
 
-错误码：`BAD_TITLE` `BAD_NAME` `BAD_STATUS` `MISSING_REASON` `BAD_DATE` `BAD_ORDER` `BAD_INDEX` `UNKNOWN_FIELD` `GROUP_NOT_FOUND` `TASK_NOT_FOUND` `GROUP_NOT_EMPTY`(409) `INBOX_PROTECTED`(409) `TASK_DELETED`(409) `BAD_JSON` `SCHEMA_TOO_NEW` `SYNC_DISABLED`(503) `CONFIRM_REQUIRED`(400) `BAD_KEY`(400) `REMOTE_NOT_FOUND`(404) `REMOTE_BAD_JSON`(502)
+错误码：`BAD_TITLE` `BAD_NAME` `BAD_STATUS` `MISSING_REASON` `BAD_DATE` `BAD_ORDER` `BAD_INDEX` `UNKNOWN_FIELD` `GROUP_NOT_FOUND` `TASK_NOT_FOUND` `BAD_STYLE` `GROUP_NOT_EMPTY`(409) `INBOX_PROTECTED`(409) `TASK_DELETED`(409) `BAD_JSON` `SCHEMA_TOO_NEW` `SYNC_DISABLED`(503) `CONFIRM_REQUIRED`(400) `BAD_KEY`(400) `REMOTE_NOT_FOUND`(404) `REMOTE_BAD_JSON`(502)
 
 ## 数据层方法（store.mjs）
 
-分组：`listGroups` `getGroup` `createGroup({name,note})` `updateGroup(id,{name,note})` `deleteGroup(id)` `reorderGroups(ids)`
+分组：`listGroups` `getGroup` `createGroup({name,note,style?})` `updateGroup(id,{name,note,style?})` `deleteGroup(id)` `reorderGroups(ids)`
 
 任务：`listTasks({group_id,include_deleted})` `getTask` `createTask` `updateTask` `setStatus(id,status,reason?)` `suspendTask(id,reason)` `resumeTask(id)` `deleteTask` `restoreTask` `moveTask(id,toGroupId,index?)` `reorderTasks(groupId,ids)`
 
 其他：`snapshot()` `validate()` `flush()` `close()` `stats()` `warnings()` `onChange(fn)` `file`
+
+## 数据结构（`data/tasks.json`，`schema_version = 2`）
+
+整个库只有一个根对象，两组数组：
+
+```json
+{
+  "schema_version": 2,
+  "groups": [
+    {
+      "group_id": "0",
+      "name": "收集箱",
+      "sort_index": 1,
+      "note": null,
+      "style": { "tone": null, "accent": null, "font_family": null,
+                 "font_scale": 1, "icon": null, "collapsed": false }
+    }
+  ],
+  "tasks": [
+    {
+      "task_id": "1764813000000-ab3f",
+      "title": "催办物业",
+      "group_id": "0",
+      "sort_index": 1,
+      "status": "normal",
+      "suspend_reason": null,
+      "due_at": "2026-12-07T18:00",
+      "note": null,
+      "created_at": "2026-12-04T09:00:00",
+      "completed_at": null,
+      "deleted_at": null,
+      "style": { "tone": null, "font_scale": 1, "pin": false }
+    }
+  ]
+}
+```
+
+### `style`：个性化展示存在哪里
+
+每个分组、每条任务都挂一个 `style` 对象，**跟着数据一起存在同一个 JSON 里**——不另建文件、不放 localStorage。这样换浏览器、换设备、以后手机端只读，看到的样式完全一致；备份一份 JSON 就等于备份了全部外观设置。
+
+| 对象 | 字段 | 类型 / 值域 | 现状 |
+|---|---|---|---|
+| group | `tone` | `null`（自动）/ `1..8` 预设色号 | **已生效**：决定帽子底色、字色、描边 |
+| group | `accent` | `null` / `#RRGGBB` | 预留：自定义主色，覆盖预设色板 |
+| group | `font_family` | `null` / ≤ 40 字符 | 预留：分组标题字体 |
+| group | `font_scale` | `0.8..1.5`，默认 `1` | 预留：整组字号倍率 |
+| group | `icon` | `null` / ≤ 16 字符 | 预留：标题前的小图标或短标记 |
+| group | `collapsed` | 布尔，默认 `false` | 预留：默认折叠成只留帽子 |
+| task | `tone` | `null` / `1..8` | 预留：单条任务的标记色 |
+| task | `font_scale` | `0.8..1.5`，默认 `1` | 预留：单条任务字号 |
+| task | `pin` | 布尔，默认 `false` | 预留：置顶显示 |
+
+几条约定，前端照此预期即可：
+
+1. **写严格**。`PATCH` 的 `style` 只认上表字段：未知键报 `UNKNOWN_FIELD`，值越界报 `BAD_STYLE`，拒绝时不改任何数据。
+2. **写是部分合并**。只传 `{tone: 3}` 不会把 `accent`、`icon` 清空，前端不用回传全部字段。
+3. **读宽容**。手工改坏（`tone: 99`、`accent: "blue"`、塞了不认识的键）不会挡住启动：坏字段退回默认值、好字段保留，问题写进 `warnings()`（`BAD_STYLE` / `BAD_STYLE_FIELD`）。
+4. **`tone = null` 不是「没颜色」**，而是「交给前端按 `group_id` 稳定取色」：同一个分组永远同一个颜色，拖动、重排都不会变色。规则在 `web/js/ui/view.js` 的 `toneOf()`。
+5. **为什么现在就预留**。这些字段大多还没参与渲染，但结构先落下来，将来加字体、图标、折叠只改前端读法，不用再迁移数据文件，也不会出现「前端想要的字段后端不认」。
+6. **schema v1 → v2 只多了 `style`**：老文件加载时自动补默认值，不需要手工迁移。
 
 ## 文档里几处没写死，我这样定了
 

@@ -19,8 +19,10 @@ export async function refresh() {
 
 // ---------------------------------------------------------------- 分组
 
-export async function createGroup(name, note) {
-  await api.createGroup({ name, note: note ?? null });
+export async function createGroup(name, note, style = null) {
+  const payload = { name, note: note ?? null };
+  if (style) payload.style = style;
+  await api.createGroup(payload);
   return refresh();
 }
 

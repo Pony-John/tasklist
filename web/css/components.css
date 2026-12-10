@@ -31,44 +31,38 @@
   flex-direction: column;
   min-width: 0;
   border: 1px solid var(--line);
-  border-radius: var(--radius-2);
+  border-radius: var(--radius-3);
   background: var(--bg);
-  box-shadow: var(--shadow-1);
+  box-shadow: var(--shadow-card);
   overflow: hidden;
+  transition: box-shadow 0.15s ease, border-color 0.15s ease;
 }
 
 .card:hover {
   border-color: var(--line-strong);
 }
 
+/* 被拖动的卡片留在原位当一个"虚线空位"：
+   它随预览一起移动，所以看到的就是松手后它占的位置，不再靠蓝色描边猜。 */
 .card.is-dragging {
-  opacity: 0.45;
+  opacity: 0.55;
+  border-style: dashed;
+  border-color: var(--line-strong);
+  box-shadow: none;
+  background: var(--bg-subtle);
 }
 
-.card.is-drop-target {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 1px var(--accent);
-}
-
-/* 分组的插入位置：卡片左/内侧描边（横向平铺，所以看左右）。
-   注意不能用卡片外侧的竖线——.card 有 overflow:hidden 会把它裁掉。 */
-.card.is-drop-before {
-  box-shadow: inset 3px 0 0 var(--accent);
-}
-
-.card.is-drop-after {
-  box-shadow: inset -3px 0 0 var(--accent);
-}
-
-/* 拖到画布空白处：排到最后 */
-.board.is-drop-target {
-  box-shadow: inset 0 0 0 2px var(--accent);
-  border-radius: var(--radius-2);
-}
+/* ---------- 帽子（分组标题色带） ----------
+   整条通栏，颜色由 data-tone 决定（1..6 循环）。
+   它是页面上唯一的大面积色块，所以标题天然是视觉第一层。 */
 
 .card__head {
   position: relative;
-  padding: var(--space-3) var(--space-3) var(--space-2);
+  padding: var(--space-3) var(--space-4) var(--space-3);
+  background-color: var(--tone-bg);
+  background-image: linear-gradient(180deg, var(--tone-veil), rgba(255, 255, 255, 0) 72%);
+  border-bottom: 1px solid var(--tone-line);
+  color: var(--tone-ink);
   cursor: grab;
 }
 
@@ -78,21 +72,48 @@
 
 .card__heading {
   min-width: 0;
-  padding-right: 72px;
+  padding-right: 84px;
 }
 
+/* 一级：分组名。全站最大号字 + 最重字重，且落在色带上 */
 .card__title {
   font-size: var(--text-lg);
+  font-weight: var(--fw-bold);
+  letter-spacing: -0.01em;
+  color: var(--tone-ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+/* 二级：计数与最近日期。比标题小 5px、轻两档，透明度再压一档 */
 .card__meta {
-  display: block;
-  margin-top: 2px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
   font-size: var(--text-xs);
-  color: var(--fg-muted);
+  font-weight: var(--fw-medium);
+  color: var(--tone-ink);
+  opacity: 0.72;
+}
+
+.card__stats {
+  font-variant-numeric: tabular-nums;
+}
+
+.card__date {
+  font-size: var(--text-2xs);
+  letter-spacing: 0.02em;
+}
+
+/* 计数和日期之间加一个弱化的间隔点，避免两个数字糊在一起 */
+.card__date::before {
+  content: "·";
+  margin-right: var(--space-1);
+  font-weight: var(--fw-normal);
+  opacity: 0.8;
 }
 
 .card__tools {
@@ -100,7 +121,7 @@
   top: var(--space-2);
   right: var(--space-2);
   display: flex;
-  gap: 2px;
+  gap: var(--space-1);
   opacity: 0;
   transition: opacity 0.12s ease;
 }
@@ -110,33 +131,69 @@
   opacity: 1;
 }
 
+/* 帽子上的按钮：用一层薄白纱做底，避免和色带直接撞色 */
+.card__tools .btn {
+  min-height: 26px;
+  border-color: transparent;
+  background: var(--tone-veil);
+  color: var(--tone-ink);
+}
+
+.card__tools .btn:hover {
+  background: var(--bg);
+}
+
+.card__tools .btn--danger {
+  color: var(--danger);
+}
+
+/* 三级：分组备注。左侧一道细色线做"引文"标记，字号回到 12px */
 .card__note {
-  padding: 0 var(--space-3) var(--space-2);
+  margin: var(--space-2) var(--space-4) 0;
+  padding: 0 var(--space-2) 0 var(--space-3);
+  border-left: 2px solid var(--tone-line);
   font-size: var(--text-xs);
+  line-height: 1.6;
+  color: var(--fg-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* 空备注也占位，保证每张卡片头部的总高度一致 */
+.card__note--empty {
   color: var(--fg-faint);
-  line-height: 1.45;
+  border-left-style: dashed;
+  opacity: 0.7;
 }
 
 .card__list {
   flex: 1;
-  min-height: 56px;
+  min-height: 64px;
   border-top: 1px solid var(--line);
 }
 
 .card__empty {
-  padding: var(--space-4) var(--space-3);
+  padding: var(--space-5) var(--space-4);
   font-size: var(--text-sm);
   color: var(--fg-faint);
+  text-align: center;
 }
 
 .card__foot {
-  padding: var(--space-2) var(--space-2);
-  border-top: 1px dashed var(--line);
+  padding: var(--space-2);
+  border-top: 1px solid var(--line);
 }
 
 .card__foot .btn {
   width: 100%;
   justify-content: flex-start;
+  color: var(--fg-muted);
+}
+
+.card__foot .btn:hover {
+  color: var(--fg);
 }
 
 /* ---------- 任务列表 ---------- */
@@ -149,10 +206,11 @@
   display: flex;
   align-items: flex-start;
   gap: var(--space-2);
-  padding: 6px var(--space-2);
+  padding: 4px 10px;
   border-bottom: 1px solid var(--line);
   user-select: none;
   cursor: grab;
+  transition: background-color 0.1s ease;
 }
 
 .task:active {
@@ -202,44 +260,75 @@
   box-shadow: inset 0 0 0 2px var(--accent);
 }
 
-/* 勾选圆点 */
+/* 勾选：视觉 20px，热区 34px
+   按钮本身是 34×34 的透明方块，圆环用 ::before 画、符号用 ::after 放。
+   看起来很小、点起来很大：鼠标（≥32px）和手指（≥44px）都能一次命中，
+   也不会把任务行的排版撑高。 */
+
 .check {
+  position: relative;
   flex: none;
   display: grid;
   place-items: center;
-  width: 18px;
-  height: 18px;
-  margin-top: 3px;
+  width: 34px;
+  height: 34px;
+  margin: -6px 0 -6px -6px;
   padding: 0;
-  border: 1px solid var(--line-strong);
+  border: 0;
   border-radius: 50%;
-  background: var(--bg);
+  background: transparent;
   color: var(--fg);
-  font-size: 11px;
   cursor: pointer;
+  transition: background-color 0.12s ease;
 }
 
+.check::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 20px;
+  height: 20px;
+  border: 1.5px solid var(--line-strong);
+  border-radius: 50%;
+  background: var(--bg);
+  transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+/* 悬停时整块热区点亮，顺带告诉用户"可点的范围有这么大" */
 .check:hover {
+  background: var(--accent-soft);
+}
+
+.check:hover::before {
   border-color: var(--accent);
 }
 
-.task[data-status="done"] .check {
+/* 已完成：实心圆 + 对勾 */
+.task[data-status="done"] .check::before {
   border-color: var(--fg-muted);
   background: var(--fg-muted);
-  color: var(--bg);
 }
 
 .task[data-status="done"] .check::after {
   content: "✓";
+  position: relative;
+  z-index: 1;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--bg);
 }
 
-.task[data-status="suspended"] .check {
+/* 挂起：暖色空心 + 中间一点 */
+.task[data-status="suspended"] .check::before {
   border-color: var(--warn);
   background: var(--warn-soft);
 }
 
 .task[data-status="suspended"] .check::after {
   content: "";
+  position: relative;
+  z-index: 1;
   width: 6px;
   height: 6px;
   border-radius: 50%;
@@ -249,17 +338,34 @@
 .task__body {
   flex: 1;
   min-width: 0;
+  padding-top: 3px;
 }
 
+/* 四级：任务名。正文尺寸 + 中等字重，靠"比帽子轻、比备注重"定层级 */
 .task__title {
   display: block;
   word-break: break-word;
-  font-size: var(--text-sm);
+  font-size: var(--text-md);
+  font-weight: var(--fw-medium);
+  line-height: 1.45;
+  color: var(--fg);
 }
 
 .task[data-status="done"] .task__title {
   text-decoration: line-through;
   text-decoration-color: var(--fg-faint);
+  color: var(--fg-muted);
+}
+
+/* 五级：任务附加信息。11px、常规字重、最淡的一档灰 */
+.task__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: 1px;
+  font-size: var(--text-2xs);
+  color: var(--fg-faint);
 }
 
 .task__meta {

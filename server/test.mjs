@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createStore, StoreError, INBOX_ID, localISO, normalizeDueAt } from './store.mjs';
+import { createStore, StoreError, INBOX_ID, TONE_COUNT, localISO, normalizeDueAt } from './store.mjs';
 import { createServer } from './api.mjs';
 import { acquireLock, LockError } from './lock.mjs';
 import { createSync } from './sync.mjs';
@@ -47,7 +47,7 @@ function assertSortedIndexes(store, groupId) {
 test('首次启动：自动建收集箱并落盘', () => {
   const ws = workspace();
   try {
-    assert.equal(ws.store.snapshot().schema_version, 1);
+    assert.equal(ws.store.snapshot().schema_version, 2);
     const groups = ws.store.listGroups();
     assert.equal(groups.length, 1);
     assert.equal(groups[0].group_id, INBOX_ID);
@@ -66,7 +66,7 @@ test('中文与空值：note 空串归一为 null，schema 落盘可读', () => 
     assert.equal(task.title, '写日记');
     assert.equal(task.note, null);
     const raw = fs.readFileSync(ws.file, 'utf8');
-    assert.ok(raw.includes('"schema_version": 1'));
+    assert.ok(raw.includes('"schema_version": 2'));
     assert.ok(raw.includes('写日记'));
   } finally { ws.dispose(); }
 });
@@ -319,6 +319,90 @@ test('落盘与重载：数据一致，ID 与排序不变', () => {
     assert.deepEqual(second.validate(), []);
     assert.deepEqual(second.warnings(), []);
   } finally { second.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---------------------------------------------------------------- 个性化展示（style）
+
+test('分组 style：默认占位完整，tone 落盘，未被传的字段保持不变', () => {
+  const ws = workspace();
+  try {
+    const group = ws.store.createGroup({ name: '健身' });
+    assert.deepEqual(group.style, { tone: null, accent: null, font_family: null, font_scale: 1, icon: null, collapsed: false });
+
+    ws.store.updateGroup(group.group_id, { style: { tone: 3 } });
+    assert.equal(ws.store.getGroup(group.group_id).style.tone, 3);
+
+    const saved = JSON.parse(fs.readFileSync(ws.file, 'utf8'));
+    assert.equal(saved.schema_version, 2);
+    assert.equal(saved.groups.find((g) => g.group_id === group.group_id).style.tone, 3, 'tone 必须落到磁盘');
+
+    ws.store.updateGroup(group.group_id, { style: { accent: '#2F6FB3' } });
+    const after = ws.store.getGroup(group.group_id).style;
+    assert.equal(after.accent, '#2f6fb3', '色值统一小写');
+    assert.equal(after.tone, 3, 'style 是部分合并，没传的 tone 不应被清掉');
+    assert.deepEqual(ws.store.validate(), []);
+  } finally { ws.dispose(); }
+});
+
+test('分组 style 写入校验：坏值被拒绝且不改动数据', () => {
+  const ws = workspace();
+  try {
+    const group = ws.store.createGroup({ name: 'G' });
+    const original = ws.store.getGroup(group.group_id).style;
+    assert.throws(() => ws.store.updateGroup(group.group_id, { style: { tone: TONE_COUNT + 1 } }), (e) => e.code === 'BAD_STYLE');
+    assert.throws(() => ws.store.updateGroup(group.group_id, { style: { tone: 0 } }), (e) => e.code === 'BAD_STYLE');
+    assert.throws(() => ws.store.updateGroup(group.group_id, { style: { accent: 'red' } }), (e) => e.code === 'BAD_STYLE');
+    assert.throws(() => ws.store.updateGroup(group.group_id, { style: { font_scale: 2 } }), (e) => e.code === 'BAD_STYLE');
+    assert.throws(() => ws.store.updateGroup(group.group_id, { style: { glow: true } }), (e) => e.code === 'UNKNOWN_FIELD');
+    assert.throws(() => ws.store.updateGroup(group.group_id, { style: 'blue' }), (e) => e.code === 'BAD_STYLE');
+    assert.deepEqual(ws.store.getGroup(group.group_id).style, original);
+  } finally { ws.dispose(); }
+});
+
+test('旧数据缺 style：加载补默认；坏 style 字段降级并记 warning', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasklist-style-'));
+  const file = path.join(dir, 'tasks.json');
+  fs.writeFileSync(file, JSON.stringify({
+    schema_version: 1,
+    groups: [
+      { group_id: '0', name: '收集箱', sort_index: 1, note: null },
+      { group_id: '1764813000000-aaa', name: '带坏样式', sort_index: 2, note: null, style: { tone: 99, accent: 'blue', font_scale: 3, glow: true } },
+    ],
+    tasks: [
+      { task_id: '1764813000001-bbb', title: 'T', group_id: '0', sort_index: 1, status: 'normal', suspend_reason: null, due_at: null, note: null, created_at: '2026-12-01T09:00:00', completed_at: null, deleted_at: null },
+    ],
+  }), 'utf8');
+
+  const store = createStore({ file, autosaveMs: 0 });
+  try {
+    const codes = store.warnings().map((w) => w.code);
+    assert.ok(codes.includes('SCHEMA_OLD'), `应有 SCHEMA_OLD，实际 ${codes.join(',')}`);
+    assert.ok(codes.includes('BAD_STYLE'), '坏 tone / 坏 accent / 坏 font_scale 应记 BAD_STYLE');
+    assert.ok(codes.includes('BAD_STYLE_FIELD'), '未知 style 键应记 BAD_STYLE_FIELD');
+
+    const group = store.getGroup('1764813000000-aaa');
+    assert.equal(group.style.tone, null);
+    assert.equal(group.style.accent, null);
+    assert.equal(group.style.font_scale, 1);
+    assert.equal(store.getGroup(INBOX_ID).style.tone, null, '老数据的分组自动补齐默认 style');
+
+    assert.deepEqual(store.getTask('1764813000001-bbb').style, { tone: null, font_scale: 1, pin: false });
+    assert.deepEqual(store.validate().filter((issue) => issue.level === 'error'), []);
+  } finally { store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('任务 style：默认占位，支持部分更新', () => {
+  const ws = workspace();
+  try {
+    const task = ws.store.createTask({ title: 'T' });
+    assert.deepEqual(task.style, { tone: null, font_scale: 1, pin: false });
+    ws.store.updateTask(task.task_id, { style: { pin: true } });
+    const after = ws.store.getTask(task.task_id);
+    assert.equal(after.style.pin, true);
+    assert.equal(after.style.font_scale, 1);
+    assert.equal(after.status, 'normal', '改 style 不应影响状态');
+    assert.deepEqual(ws.store.validate(), []);
+  } finally { ws.dispose(); }
 });
 
 test('损坏的 JSON：备份原文件、按空库启动并给出警告', () => {
