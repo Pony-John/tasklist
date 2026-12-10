@@ -13,7 +13,7 @@ node server/index.mjs --sync 0        # 临时关闭云端备份，只本地跑
 node server/index.mjs --sync 1        # 强制开启云端备份（覆盖配置里的 enabled）
 node server/index.mjs --config D:\c.json # 换配置文件
 node server/index.mjs --log debug     # 临时把日志开到最详细
-node --test server/test.mjs           # 37 个用例
+node --test server/test.mjs           # 42 个用例
 ```
 
 同一个地址就是前端页面：浏览器打开 `http://127.0.0.1:8787/`。接口在 `/api/*`，其余路径由 `static.mjs` 托管 `web/` 目录。
@@ -71,8 +71,11 @@ const { ok, data, error } = await res.json();
 | GET | `/api/sync/verify?key=` | 只读校验一份云端备份（sha256/字节数/计数），不推不拉 |
 | POST | `/api/sync/push` | 立即推一份，`{reason: "hour"\|"modify"}` |
 | POST | `/api/sync/pull` | **灾难恢复**：拉云端覆盖本地，必须 `{confirm:"REPLACE_LOCAL"}` |
+| GET | `/api/archive` | 归档文件的统计（条数、按 `deleted`/`completed` 分类、文件大小） |
+| GET | `/api/archive/records?limit=&reason=` | 读归档明细（默认最近 20 条，可按原因过滤） |
+| POST | `/api/sync/archive` | 立即把归档文件催传一份到云端（不用等启动时的日检查） |
 
-错误码：`BAD_TITLE` `BAD_NAME` `BAD_STATUS` `MISSING_REASON` `BAD_DATE` `BAD_ORDER` `BAD_INDEX` `UNKNOWN_FIELD` `GROUP_NOT_FOUND` `TASK_NOT_FOUND` `BAD_STYLE` `GROUP_NOT_EMPTY`(409) `INBOX_PROTECTED`(409) `TASK_DELETED`(409) `BAD_JSON` `SCHEMA_TOO_NEW` `SYNC_DISABLED`(503) `CONFIRM_REQUIRED`(400) `BAD_KEY`(400) `REMOTE_NOT_FOUND`(404) `REMOTE_BAD_JSON`(502)
+错误码：`BAD_TITLE` `BAD_NAME` `BAD_STATUS` `MISSING_REASON` `BAD_DATE` `BAD_ORDER` `BAD_INDEX` `UNKNOWN_FIELD` `GROUP_NOT_FOUND` `TASK_NOT_FOUND` `BAD_STYLE` `GROUP_NOT_EMPTY`(409) `INBOX_PROTECTED`(409) `TASK_DELETED`(409) `BAD_JSON` `SCHEMA_TOO_NEW` `SYNC_DISABLED`(503) `CONFIRM_REQUIRED`(400) `BAD_KEY`(400) `REMOTE_NOT_FOUND`(404) `REMOTE_BAD_JSON`(502) `ARCHIVE_FAILED`(503)
 
 ## 数据层方法（store.mjs）
 
@@ -143,6 +146,57 @@ const { ok, data, error } = await res.json();
 5. **为什么现在就预留**。这些字段大多还没参与渲染，但结构先落下来，将来加字体、图标、折叠只改前端读法，不用再迁移数据文件，也不会出现「前端想要的字段后端不认」。
 6. **schema v1 → v2 只多了 `style`**：老文件加载时自动补默认值，不需要手工迁移。
 
+## 归档（`data/archive.json`）：主文件只留最近各 30 条
+
+「已完成」「已删除」都是软状态，点错了能撤回来，但会一直攒着。不加控制的话，几年后主文件会变成几千条已完成记录——启动要读、每次保存要写、每次备份要传，全是无用负担。
+
+所以设了上限，写死在 `store.mjs` 顶部：
+
+| 常量 | 值 | 含义 |
+|---|---|---|
+| `KEEP_DELETED` | 30 | 主文件里最多留 30 条已删除（按 `deleted_at` 新→旧） |
+| `KEEP_COMPLETED` | 30 | 主文件里最多留 30 条已完成（按 `completed_at` 新→旧） |
+
+超出的条目**不会丢**，它们被追加进 `data/archive.json`（append-only，只增不改），主文件里随即移除。这样：
+
+- 主文件永远小：最近的东西都在，历史长尾在归档里；
+- 回收站永远是"最近 30 条"，不会变成一个翻不完的列表；
+- 备份更省：每小时/每次修改传的都是那份小文件。
+
+归档文件结构：
+
+```json
+{
+  "schema_version": 1,
+  "created_at": "2026-12-10T08:00:00.000Z",
+  "updated_at": "2026-12-10T09:12:31.000Z",
+  "records": [
+    {
+      "reason": "deleted",
+      "archived_at": "2026-12-10T09:12:31.000Z",
+      "source_at": "2026-12-03T18:20:00",
+      "group_name": "收集箱",
+      "task": { "...原样一条 task..." }
+    }
+  ]
+}
+```
+
+`reason` 只有 `deleted` / `completed` 两种；`source_at` 是它当初被删除/完成的时刻（在 `task.deleted_at` / `task.completed_at` 里）；`group_name` 是当时的组名快照，组后来被删了也还能看懂这条属于哪儿。
+
+几条硬规矩：
+
+1. **先写归档，再删内存**。归档写失败就整轮放弃裁剪（宁可主文件大一点，也不让数据凭空消失）。删组时若组内还有回收站条目，先归档再永久移除，失败则整个删组请求返回 `ARCHIVE_FAILED`(503)。
+2. **原子写**。临时文件 + `rename`，中途断电不会留下半个 JSON。
+3. **坏文件不静默丢**。加载时若 JSON 损坏，把它改名成 `archive.corrupt-<时间戳>.json` 留档，然后从空归档重新开始，并打一条 WARN。
+4. **不参与启动校验**。归档是冷数据，读它不阻塞启动；`GET /api/archive` 只看统计。
+
+云端对应一份 `archive/YYYY_MM_DD.json`（**每天最多一份**）：
+
+- 每次启动检查一次云端有没有"今天"的那份：有就跳过（`skipped: "already-today"`），没有才上传；
+- 上传后立刻 GET 读回、比对 sha256（云端校验），再删掉其它日期的归档文件——远端只留一份，不滚版本；
+- 归档为空（`records === 0`）时连请求都不发；`POST /api/sync/archive` 可以手动催一次（`{force:true}` 覆盖当天那份）。
+
 ## 文档里几处没写死，我这样定了
 
 写代码总会撞上文档的缝隙，这几条是明确取舍，前端照此预期即可：
@@ -167,11 +221,14 @@ latest.json                       每次推送都覆盖，手机端只读这个
 latest.meta.json                  同一次推送的元信息（导出时间/设备/sha256/计数）
 hourly/2026_12_09____15.json      每天 6:00-23:00 每小时一份，保留最近 7 天
 mod/2026_12_09____15_56_15.json   每次本地修改一份，保留最新 100 份
+archive/2026_12_10.json           归档文件，每天最多一份，远端只留一份
 ```
 
 两个目录都是扁平的，文件名就是时间：`年_月_日` + 4 个下划线 + `时`（修改快照再补 `_分_秒`）。固定宽度让字典序等于时间序，清理时不用解析 JSON，按文件名排就行。
 
 **触发**：`store` 的每次变更 → 防抖 2s → 推一份 `modify`；每小时槽位（每 30s 检查一次）→ 补推一份 `hour`；退出时再推一份。小时快照不靠"整点瞬间"，而是"这一小时的槽位还没推过就补"，所以电脑睡眠/定时器漂移不会漏。
+
+归档另走一条更慢的线：**每次启动检查一次**云端有没有今天的那份（`archive/2026_12_10.json`），没有才上传，有就跳过——所以一天最多一次，不会因为反复重启把免费额度刷完。
 
 **恢复**（手动，不接业务）：
 
@@ -214,7 +271,8 @@ curl.exe -s -X POST -H "content-type: application/json" `
 ## 文件
 
 ```
-server/store.mjs   数据层（铁律全在这）
+server/store.mjs   数据层（铁律全在这，含 30/30 裁剪）
+server/archive.mjs 归档文件（append-only、原子写、坏文件留档）
 server/api.mjs     HTTP 路由 + JSON 收发
 server/static.mjs  静态文件托管（只给前端发文件，不碰业务）
 server/index.mjs   启动入口（建日志 → 读配置 → 抢锁 → 开数据 → 起同步 → 监听 → 优雅退出）
@@ -222,10 +280,11 @@ server/config.mjs  配置加载与脱敏（命令行 > 环境变量 > config.loc
 server/log.mjs     分级日志（多 sink、按天轮转、脱敏、作用域）
 server/lock.mjs    单实例锁（pid + 心跳 + 陈旧回收）
 server/webdav.mjs  WebDAV 客户端（Basic Auth、原子替换、PROPFIND 解析）
-server/sync.mjs    快照调度（小时槽位、时间戳命名、按文件名滚动清理、读时校验、灾难恢复）
-server/test.mjs    33 个用例：铁律、操作语义、持久化、损坏恢复、HTTP、锁、同步、日志
-data/tasks.json    运行时生成，首次启动自动建库
-data/sync-state.json  同步状态（小时槽位、修改快照计数），丢了只会让清理时机重算
+server/sync.mjs    快照调度（小时槽位、时间戳命名、按文件名滚动清理、读时校验、灾难恢复、归档日推送）
+server/test.mjs    42 个用例：铁律、操作语义、持久化、损坏恢复、HTTP、锁、同步、日志、归档
+data/tasks.json    运行时生成，首次启动自动建库（只留最近各 30 条已完成/已删除）
+data/archive.json  归档文件，超出的已删除/已完成条目追加到这里
+data/sync-state.json  同步状态（小时槽位、修改快照计数、上次归档日期），丢了只会让清理时机重算
 data/logs/         运行日志（按天轮转，已 gitignore）
 config.example.json   配置模板（可提交）
 config.local.json     本地凭据（已 gitignore，勿提交）

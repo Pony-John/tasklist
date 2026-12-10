@@ -20,6 +20,8 @@
   /* ---------- 字体 ---------- */
   --font-sans: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
   --font-mono: ui-monospace, "Cascadia Code", Consolas, monospace;
+  /* emoji 走系统自带的彩色字体，不引外部资源：离线、不联网也能显示 */
+  --font-emoji: "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", "Twemoji Mozilla", sans-serif;
 
   /* ---------- 字号阶梯（约 1.25 倍，只用四级正文层次） ---------- */
   --text-2xs: 11px;   /* 微标签：日期、计数单位 */
@@ -27,6 +29,7 @@
   --text-sm: 13px;    /* 次级正文：按钮、空态 */
   --text-md: 14px;    /* 正文：任务标题 */
   --text-lg: 17px;    /* 一级标题：分组名 */
+  --text-card-title: 19px;  /* 分组名专用：比 --text-lg 再大一档，帽子才是第一层 */
   --text-xl: 21px;    /* 页面标题 */
 
   /* ---------- 字重 ---------- */
@@ -143,6 +146,14 @@
   /* 排序动画：快起慢停，模拟"手里拿着卡片"的短促惯性 */
   --motion-sort: 220ms;
   --ease-sort: cubic-bezier(0.2, 0.9, 0.3, 1);
+
+  /* 撤销按钮在屏幕上停留多久（环形倒计时按这个时长走完一圈） */
+  --motion-undo: 1500ms;
+
+  /* 浮层（emoji 面板、回收站）的层级，数字越大越靠上 */
+  --z-pop: 50;
+  --z-emoji: 55;
+  --z-undo: 60;
 
   /* 已完成任务的弱化程度：改成 1 就不弱化 */
   --done-opacity: 0.55;

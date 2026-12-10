@@ -20,6 +20,14 @@ export const SCHEMA_VERSION = 2;
 export const INBOX_ID = '0';
 export const STATUSES = Object.freeze(['normal', 'suspended', 'done']);
 
+/**
+ * 主数据里保留的长尾条数：最近 30 条已删除 + 最近 30 条已完成（不含已删除的）。
+ * 超出的移出主文件、追加进归档（data/archive.json，见 archive.mjs）。
+ * 目的：主文件永远小、写盘永远快，而历史一条不丢。
+ */
+export const KEEP_DELETED = 30;
+export const KEEP_COMPLETED = 30;
+
 const SUFFIX_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789';
 const DUE_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const DUE_DATETIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/;
@@ -244,6 +252,8 @@ export function createStore(options = {}) {
     : 200;
   const clock = typeof options.clock === 'function' ? options.clock : () => new Date();
   const log = options.log ?? NULL_LOGGER;
+  // 归档是可选依赖：不传就是“只保留 30 条，多余的丢弃”——测试与纯内存场景够用
+  const archive = options.archive ?? null;
 
   const data = { schema_version: SCHEMA_VERSION, groups: [], tasks: [] };
   const listeners = new Set();
@@ -281,8 +291,16 @@ export function createStore(options = {}) {
     data.tasks = normalized.tasks;
     runtime.loaded = true;
 
-    // 首次运行 / 文件损坏后重建，立即落盘
-    if (!existed || raw === null) flush();
+    // 启动时先把两条不变式立起来：
+    //  1) 每组里“已完成”永远排在活任务尾部（前端按这个位置算拖拽落点）
+    //  2) 回收站 / 已完成超过 30 条的部分移进归档，主文件保持小而快
+    const beforeSig = data.tasks.map((task) => `${task.task_id}:${task.sort_index}`).join('|');
+    for (const group of data.groups) if (needsDoneLast(group.group_id)) renumberLiveLast(group.group_id);
+    const rotated = rotateArchives();
+    const afterSig = data.tasks.map((task) => `${task.task_id}:${task.sort_index}`).join('|');
+
+    // 首次运行 / 文件损坏后重建 / 启动时修过结构，都要立刻落盘
+    if (!existed || raw === null || rotated.moved > 0 || beforeSig !== afterSig) flush();
 
     if (log.isEnabled('debug')) {
       log.debug('数据已加载', {
@@ -614,6 +632,99 @@ export function createStore(options = {}) {
     for (const task of dead) task.sort_index = cursor++;
   }
 
+  /**
+   * 活任务的“标准顺序”：未完成的在前（按现有 sort_index），已完成的排在最后。
+   *
+   * 这条不变式是给前端算落点用的：已完成任务被折叠在卡片底部、不参与拖拽，
+   * 前端算出的 index 只数“未完成的行”。只要后端保证已完成永远排在活任务尾部，
+   * 这个 index 直接对得上后端的位置，不需要两边各算一套。
+   */
+  function liveOrderIds(groupId) {
+    const live = data.tasks.filter((t) => t.group_id === groupId && !t.deleted_at);
+    const active = live.filter((t) => t.status !== 'done').sort((a, b) => a.sort_index - b.sort_index);
+    const done = live.filter((t) => t.status === 'done').sort((a, b) => a.sort_index - b.sort_index);
+    return [...active, ...done].map((t) => t.task_id);
+  }
+
+  /** 按标准顺序重新编号（不改内容、不改顺序，只把序号压实） */
+  function renumberLiveLast(groupId) {
+    const ids = liveOrderIds(groupId);
+    const live = data.tasks.filter((t) => t.group_id === groupId && !t.deleted_at);
+    if (ids.length !== live.length) return;
+    resequenceGroup(groupId, ids);
+  }
+
+  /** 组里是否有“已完成排在未完成前面”的乱序（有才需要重排，避免每次启动都改数据） */
+  function needsDoneLast(groupId) {
+    const live = data.tasks
+      .filter((t) => t.group_id === groupId && !t.deleted_at)
+      .sort((a, b) => a.sort_index - b.sort_index);
+    let sawDone = false;
+    for (const task of live) {
+      if (task.status === 'done') sawDone = true;
+      else if (sawDone) return true;
+    }
+    return false;
+  }
+
+  /**
+   * 长尾归档：把超出保留额度的已删除 / 已完成任务移出主数据，追加进 archive.json。
+   *
+   * 顺序是“先归档、再删除内存”：宁可归档里多一条，也不允许主数据里少一条却没人记得。
+   * 已删除的按 deleted_at 由新到旧保留最近 30 条；已完成的按 completed_at 同样保留 30 条。
+   */
+  function rotateArchives() {
+    const byNewest = (field) => (a, b) => {
+      const left = a[field] ?? '';
+      const right = b[field] ?? '';
+      if (left === right) return a.task_id.localeCompare(b.task_id);
+      return left < right ? 1 : -1;
+    };
+
+    const dead = data.tasks.filter((t) => t.deleted_at).sort(byNewest('deleted_at'));
+    const done = data.tasks.filter((t) => !t.deleted_at && t.status === 'done').sort(byNewest('completed_at'));
+
+    const evicted = [];
+    const groupName = (groupId) => data.groups.find((g) => g.group_id === groupId)?.name ?? null;
+    const queue = (rows, keep, reason, field) => {
+      for (const task of rows.slice(keep)) {
+        evicted.push({
+          reason,
+          source_at: task[field] ?? null,
+          group_name: groupName(task.group_id),
+          task: cloneTask(task),
+        });
+      }
+    };
+    queue(dead, KEEP_DELETED, 'deleted', 'deleted_at');
+    queue(done, KEEP_COMPLETED, 'completed', 'completed_at');
+
+    if (evicted.length === 0) return { moved: 0 };
+
+    if (archive) {
+      try {
+        archive.append(evicted);
+      } catch (error) {
+        // 归档写不进去就整轮放弃：主数据保持原样，等下次再试。绝不为了“瘦身”而丢数据。
+        log.error('归档写入失败，本次不移出任何条目', { message: error.message, count: evicted.length });
+        return { moved: 0, error: error.message };
+      }
+    }
+
+    const ids = new Set(evicted.map((item) => item.task.task_id));
+    data.tasks = data.tasks.filter((t) => !ids.has(t.task_id));
+    for (const groupId of new Set(evicted.map((item) => item.task.group_id))) renumberLiveLast(groupId);
+
+    log.info('长尾归档', {
+      moved: evicted.length,
+      keptDeleted: Math.min(dead.length, KEEP_DELETED),
+      keptCompleted: Math.min(done.length, KEEP_COMPLETED),
+      archive: archive ? archive.file && path.basename(archive.file) : null,
+    });
+    return { moved: evicted.length };
+  }
+
+  /** 返回状态是否真的发生了变化（供调用方决定要不要重排、要不要做归档） */
   function applyStatus(task, status, reason) {
     if (!STATUSES.includes(status)) {
       throw new StoreError('BAD_STATUS', `status 只允许 ${STATUSES.join(' / ')}，收到：${String(status)}`);
@@ -622,52 +733,54 @@ export function createStore(options = {}) {
       if (status === 'suspended' && reason !== undefined) {
         task.suspend_reason = requireReason(reason);
       }
-      return;
+      return false;
     }
     if (status === 'done') {
       task.status = 'done';
       task.completed_at = localISO(clock());
       task.suspend_reason = null;
-      return;
+      return true;
     }
     if (status === 'suspended') {
       task.suspend_reason = requireReason(reason ?? task.suspend_reason);
       task.status = 'suspended';
       task.completed_at = null;
-      return;
+      return true;
     }
     task.status = 'normal';
     task.suspend_reason = null;
     task.completed_at = null;
+    return true;
   }
 
+  /**
+   * 落点 index 一律按“未完成任务的位置”来数（前端只看得到这些行），
+   * 已完成任务固定排在尾部，所以两侧算出来的位置天然一致。
+   */
   function relocateTask(task, toGroupId, index) {
     if (task.deleted_at) {
       throw new StoreError('TASK_DELETED', '已软删除的任务不可移动，请先撤销删除', 409);
     }
     requireGroup(toGroupId);
     const fromId = task.group_id;
-
     if (fromId !== toGroupId) task.group_id = toGroupId;
 
-    const live = data.tasks.filter((t) => t.group_id === toGroupId && !t.deleted_at);
-    const rest = live.filter((t) => t.task_id !== task.task_id);
+    const bucket = data.tasks.filter((t) => t.group_id === toGroupId && t.task_id !== task.task_id && !t.deleted_at);
+    const active = bucket.filter((t) => t.status !== 'done').sort((a, b) => a.sort_index - b.sort_index).map((t) => t.task_id);
+    const done = bucket.filter((t) => t.status === 'done').sort((a, b) => a.sort_index - b.sort_index).map((t) => t.task_id);
 
-    if (index === undefined || index === null) {
-      resequenceGroup(toGroupId, [...rest.map((t) => t.task_id), task.task_id]);
-    } else {
-      if (!Number.isInteger(index) || index < 0 || index > rest.length) {
-        throw new StoreError('BAD_INDEX', `index 必须是 0..${rest.length} 的整数`);
+    if (index !== undefined && index !== null) {
+      if (!Number.isInteger(index) || index < 0 || index > active.length) {
+        throw new StoreError('BAD_INDEX', `index 必须是 0..${active.length} 的整数`);
       }
-      const ordered = [
-        ...rest.slice(0, index).map((t) => t.task_id),
-        task.task_id,
-        ...rest.slice(index).map((t) => t.task_id),
-      ];
-      resequenceGroup(toGroupId, ordered);
     }
 
-    if (fromId !== toGroupId) resequenceGroup(fromId, null);
+    const at = index === undefined || index === null ? active.length : index;
+    if (task.status !== 'done') active.splice(at, 0, task.task_id);
+    else done.push(task.task_id);   // 完成态落到折叠区，位置由 completed_at 决定
+
+    resequenceGroup(toGroupId, [...active, ...done]);
+    if (fromId !== toGroupId) renumberLiveLast(fromId);
   }
 
   // ---------------------------------------------------------------- 对外 API
@@ -737,7 +850,21 @@ export function createStore(options = {}) {
     if (alive.length > 0) {
       throw new StoreError('GROUP_NOT_EMPTY', `组内还有 ${alive.length} 个未删除任务，请先移走或删除`, 409);
     }
-    // 组内仅剩已软删除任务：随组一并清理，避免 group_id 悬空
+    // 组内仅剩已软删除任务：随组一并清理，避免 group_id 悬空。
+    // 但“清理”等于永久删除，先把它们抄进归档，历史才不会真的消失。
+    const doomed = data.tasks.filter((t) => t.group_id === id);
+    if (archive && doomed.length > 0) {
+      try {
+        archive.append(doomed.map((task) => ({
+          reason: 'deleted',
+          source_at: task.deleted_at,
+          group_name: data.groups.find((g) => g.group_id === id)?.name ?? null,
+          task: cloneTask(task),
+        })));
+      } catch (error) {
+        throw new StoreError('ARCHIVE_FAILED', `归档写入失败，为保证不丢数据，本次未删除分组：${error.message}`, 503);
+      }
+    }
     data.tasks = data.tasks.filter((t) => t.group_id !== id);
     data.groups = data.groups.filter((g) => g.group_id !== id);
     normalizeGroupSort();
@@ -836,13 +963,19 @@ export function createStore(options = {}) {
     if ('due_at' in patch) task.due_at = normalizeDueAt(patch.due_at);
     if ('note' in patch) task.note = optionalText(patch.note, 'note');
     if ('style' in patch) task.style = { ...defaultTaskStyle(), ...task.style, ...readStylePatch(patch.style, TASK_STYLE_KEYS) };
+    let statusChanged = false;
     if ('status' in patch || 'suspend_reason' in patch) {
       const status = 'status' in patch ? patch.status : task.status;
-      applyStatus(task, status, 'suspend_reason' in patch ? patch.suspend_reason : undefined);
+      statusChanged = applyStatus(task, status, 'suspend_reason' in patch ? patch.suspend_reason : undefined);
     }
     if ('group_id' in patch || 'index' in patch) {
       const targetId = 'group_id' in patch ? patch.group_id : task.group_id;
       relocateTask(task, targetId, patch.index);
+    }
+    // 变成完成 / 取消完成都要重排：未完成的在前、已完成的在尾部
+    if (statusChanged) {
+      renumberLiveLast(task.group_id);
+      rotateArchives();          // 先归档（可能移出若干条），再广播快照
     }
 
     touch('task:update');
@@ -852,7 +985,12 @@ export function createStore(options = {}) {
   function setStatus(id, status, reason) {
     ensureLoaded();
     const task = requireTask(id);
-    applyStatus(task, status, reason);
+    const changed = applyStatus(task, status, reason);
+    // 完成态变化要重排（见 liveOrderIds 的注释），还要检查是否该做长尾归档
+    if (changed) {
+      renumberLiveLast(task.group_id);
+      rotateArchives();
+    }
     touch('task:status');
     return cloneTask(task);
   }
@@ -870,6 +1008,9 @@ export function createStore(options = {}) {
     const task = requireTask(id);
     if (!task.deleted_at) {
       task.deleted_at = localISO(clock());
+      // 注意：这里故意不重排。软删除要保留它原来的序号当“占位”，
+      // 撤销删除时才能回到原位（见测试「软删除不删除对象，撤销后位置不变」）。
+      rotateArchives();                  // 回收站超过 30 条时，最旧的移进归档
       touch('task:delete');
     }
     return cloneTask(task);
@@ -880,6 +1021,7 @@ export function createStore(options = {}) {
     const task = requireTask(id);
     if (task.deleted_at) {
       task.deleted_at = null;
+      // 同样不重排：序号还留在原地，撤销就直接回到原位置
       touch('task:restore');
     }
     return cloneTask(task);
@@ -896,7 +1038,13 @@ export function createStore(options = {}) {
   function reorderTasks(groupId, ids) {
     ensureLoaded();
     requireGroup(groupId);
-    resequenceGroup(groupId, ids);
+    if (!Array.isArray(ids)) throw new StoreError('BAD_ORDER', '顺序列表必须是数组');
+    const live = new Map(data.tasks.filter((t) => t.group_id === groupId && !t.deleted_at).map((t) => [t.task_id, t]));
+    // 前端只排序“未完成的行”，完成态自己排在折叠区；这里兜底再分一次组，
+    // 保证即使调用方把完成态混进来，落盘顺序仍然是 未完成 → 已完成。
+    const activeIds = ids.filter((id) => live.get(id)?.status !== 'done');
+    const doneIds = ids.filter((id) => live.get(id)?.status === 'done');
+    resequenceGroup(groupId, [...activeIds, ...doneIds]);
     touch('task:reorder');
     return listTasks({ group_id: groupId });
   }
@@ -998,6 +1146,9 @@ export function createStore(options = {}) {
     data.groups = normalized.groups;
     data.tasks = normalized.tasks;
     runtime.warnings = warnings;
+    // 恢复进来的数据也要满足“完成态在尾部”，但不再做长尾归档——
+    // 灾难恢复时不该顺手把刚恢复的东西又移出去。
+    for (const group of data.groups) if (needsDoneLast(group.group_id)) renumberLiveLast(group.group_id);
 
     touch('restore');
     flush();
@@ -1062,6 +1213,11 @@ export function createStore(options = {}) {
 
     validate,
     replaceAll,
+
+    // 归档（只读视图）：主文件只留最近各 30 条，其余在这里
+    archiveStats: () => (archive ? archive.stats() : null),
+    archiveRecords: (limit, reason) => (archive ? archive.records(limit, reason) : []),
+    archiveFile: archive ? archive.file : null,
   };
 
   load();

@@ -118,6 +118,19 @@ export function createServer(store, options = {}) {
     if (method === 'GET' && routePath === '/state') return ok(store.snapshot());
     if (method === 'GET' && routePath === '/validate') return ok({ issues: store.validate() });
 
+    // ---- 归档（主文件之外的长尾，只读）
+    if (method === 'GET' && routePath === '/archive') {
+      const stats = store.archiveStats();
+      if (!stats) {
+        return send(res, 503, { ok: false, error: { code: 'ARCHIVE_DISABLED', message: '归档未启用' } });
+      }
+      return ok(stats);
+    }
+    if (method === 'GET' && routePath === '/archive/records') {
+      const limit = Number.parseInt(url.searchParams.get('limit') ?? '50', 10);
+      return ok({ records: store.archiveRecords(Number.isNaN(limit) ? 50 : limit, url.searchParams.get('reason')) });
+    }
+
     // ---- 云端同步（只读状态）
     if (method === 'GET' && routePath === '/sync') {
       if (!sync) {
@@ -160,6 +173,13 @@ export function createServer(store, options = {}) {
       const body = await readBody(req);
       const reason = body.reason === 'hour' ? 'hour' : 'modify';
       return ok(await sync.pushNow(reason));
+    }
+    if (method === 'POST' && routePath === '/sync/archive') {
+      if (!sync) {
+        return send(res, 503, { ok: false, error: { code: 'SYNC_DISABLED', message: '云端同步未启用（缺少配置或凭据）' } });
+      }
+      // 手动催一次归档上传（正常流程是“每天第一次启动”自动检查并上传）
+      return ok(await sync.pushArchive({ force: true }));
     }
     if (method === 'POST' && routePath === '/sync/pull') {
       if (!sync) {

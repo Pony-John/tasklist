@@ -19,6 +19,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createLogger } from './log.mjs';
 import { createStore } from './store.mjs';
+import { createArchive } from './archive.mjs';
 import { createServer } from './api.mjs';
 import { serveStatic } from './static.mjs';
 import { loadConfig, describeConfig } from './config.mjs';
@@ -85,8 +86,10 @@ if (serverCfg.singleInstance) {
 // ---------------------------------------------------------------- 2. 数据层
 
 let store;
+let archive = null;
 try {
-  store = createStore({ file: serverCfg.dataFile, log: log.child('store') });
+  archive = createArchive({ file: serverCfg.archiveFile, log: log.child('archive') });
+  store = createStore({ file: serverCfg.dataFile, log: log.child('store'), archive });
 } catch (error) {
   boot.error('数据文件无法读取', { code: error.code ?? null, message: error.message });
   if (lock) lock.release();
@@ -117,6 +120,7 @@ if (syncCfg.enabled) {
     client,
     stateFile: syncCfg.stateFile,
     log: log.child('sync'),
+    archive,
   });
   sync.start();
 }
@@ -150,12 +154,14 @@ server.listen(serverCfg.port, serverCfg.host, () => {
   console.log('');
   console.log('极简任务清单 · 服务已启动');
   console.log(`  数据文件  ${store.file}`);
+  const arch = store.archiveStats();
+  if (arch) console.log(`  归档文件  ${store.archiveFile}（${arch.records} 条历史，主文件只留最近各 30 条）`);
   console.log(`  接口地址  http://${serverCfg.host}:${serverCfg.port}/api/health`);
   if (hasWeb) console.log(`  页面地址  http://${serverCfg.host}:${serverCfg.port}/`);
   console.log(`  当前数据  ${stats.groups} 个分组 / ${stats.tasks} 个任务（未删除 ${stats.alive}）`);
   console.log(`  实例锁    ${serverCfg.singleInstance ? serverCfg.lockFile : '已关闭'}`);
   if (syncCfg.enabled) {
-    console.log(`  云端备份  ${brief.sync.url} · ${brief.sync.remoteRoot} · ${brief.sync.window} · 保留 ${brief.sync.keepDays} 天 / ${brief.sync.modKeep} 份`);
+    console.log(`  云端备份  ${brief.sync.url} · ${brief.sync.remoteRoot} · ${brief.sync.window} · 保留 ${brief.sync.keepDays} 天 / ${brief.sync.modKeep} 份 + 归档每天 1 份`);
   } else {
     console.log('  云端备份  已关闭（仅本地运行）');
   }

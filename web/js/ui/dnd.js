@@ -228,6 +228,12 @@ export function enableDnd({ onTaskDrop, onGroupDrop }) {
   // ---------------------------------------------------------------- 生命周期
 
   document.addEventListener('dragstart', (event) => {
+    // 按钮上的按下-拖动不该变成"拖卡片"：图标位、设置、删除都在帽子里
+    if (event.target.closest('button, input, textarea, select')) {
+      event.preventDefault();
+      return;
+    }
+
     const handle = event.target.closest('[data-drag-kind]');
     if (!handle) return;
 

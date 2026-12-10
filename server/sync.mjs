@@ -6,6 +6,7 @@
  *   latest.meta.json                  同一时刻的元信息：sha256 / prev_sha256 / bytes / 设备 / 计数
  *   hourly/2026_12_09____15.json      6:00-23:00 每小时一份，保留最近 keepDays 天
  *   mod/2026_12_09____15_28_37.json   每次本地修改一份，保留最新 modKeep 份
+ *   archive/2026_12_10.json           归档文件（历史长尾），每天最多传一次，云端只留一份
  *
  * 命名用固定宽度的本地时间（年_月_日____时[_分_秒]），好处是字典序 == 时间序，
  * 清理时不用解析 JSON，直接按文件名排即可。日期与小时之间用 4 个下划线，是为了让
@@ -104,6 +105,9 @@ export function createSync(options = {}) {
   const modKeep = config.modKeep;
   const from = config.hourlyFrom;
   const to = config.hourlyTo;
+  // 归档是可选依赖：有它才有“归档上传”，没有就纯备份任务数据
+  const archive = options.archive ?? null;
+  const ARCHIVE_DIR = 'archive';
 
   const state = {
     modCount: 0,
@@ -125,6 +129,8 @@ export function createSync(options = {}) {
     stopped: true,
     suppress: false,
     rootReady: false,
+    archivePushing: false,
+    lastArchive: null,
     counters: { pushOk: 0, pushFail: 0 },
   };
 
@@ -143,6 +149,7 @@ export function createSync(options = {}) {
         state.lastReason = typeof raw.lastReason === 'string' ? raw.lastReason : null;
         state.lastSha256 = typeof raw.lastSha256 === 'string' ? raw.lastSha256 : null;
         state.lastBytes = Number.isInteger(raw.lastBytes) ? raw.lastBytes : null;
+        state.lastArchive = raw.lastArchive && typeof raw.lastArchive === 'object' ? raw.lastArchive : null;
       }
     } catch {
       // 计数丢失只影响"什么时候开始清理"，不影响数据安全，重置即可
@@ -160,6 +167,7 @@ export function createSync(options = {}) {
       lastReason: state.lastReason,
       lastSha256: state.lastSha256,
       lastBytes: state.lastBytes,
+      lastArchive: state.lastArchive,
     }, null, 2)}\n`;
     try {
       fs.mkdirSync(path.dirname(stateFile), { recursive: true });
@@ -396,6 +404,114 @@ export function createSync(options = {}) {
     }
   }
 
+  // ---------------------------------------------------------------- 归档上传（每天最多一次）
+
+  /**
+   * 归档文件（本地 data/archive.json）每天最多上传一次。
+   *
+   * 流程（“检查在前、上传在后”，所以重复启动不会重复上传）：
+   *   1. 列一遍云端 archive/ 目录，如果已经有今天的 2026_12_10.json，直接跳过；
+   *   2. 没有就上传，然后立刻读回来比对 sha256（云端校验）；
+   *   3. 只保留一个版本：把其它日期的归档删掉。
+   *
+   * 失败不重试轰炸：只记一笔状态，下次启动（或手动 POST /api/sync/archive）再试。
+   */
+  async function pushArchive({ force = false } = {}) {
+    if (!archive) return { ok: false, skipped: 'no-archive' };
+    if (state.archivePushing) return { ok: false, skipped: 'busy' };
+
+    const day = fileStamp(now());
+    const name = `${day}.json`;
+    const dir = `${root}/${ARCHIVE_DIR}`;
+
+    let records = 0;
+    try { records = archive.stats().records; } catch { records = 0; }
+    if (records === 0) {
+      log.debug('归档还是空的，今天不必上传');
+      return { ok: true, skipped: 'empty' };
+    }
+
+    state.archivePushing = true;
+    const startedAt = Date.now();
+    try {
+      await ensureRoot();
+      await client.ensureDir(dir);
+
+      const entries = await client.propfind(dir, 1).catch(() => []);
+      const names = entries.map((item) => item.split('/').pop()).filter(Boolean);
+
+      if (!force && names.includes(name)) {
+        state.lastArchive = {
+          ...(state.lastArchive ?? {}),
+          day,
+          name,
+          skipped: 'already-today',
+          checkedAt: now().toISOString(),
+        };
+        saveState();
+        log.debug('今日归档已在云端，跳过上传', { name, records });
+        return { ok: true, skipped: 'already-today', name, records };
+      }
+
+      const text = archive.text();
+      const digest = sha256(text);
+      const bytes = Buffer.byteLength(text, 'utf8');
+
+      await client.putAtomic(`${dir}/${name}`, text);
+
+      // 云端校验：读回来必须一字不差
+      const back = await client.get(`${dir}/${name}`);
+      if (typeof back !== 'string' || sha256(back) !== digest) {
+        throw Object.assign(new Error('归档上传后校验不一致（读回的 sha256 与上传的不符）'), {
+          code: 'ARCHIVE_VERIFY_FAILED',
+          status: 502,
+        });
+      }
+
+      // 云端只留一个版本
+      let pruned = 0;
+      for (const other of names) {
+        if (other === name || !/^\d{4}_\d{2}_\d{2}\.json$/.test(other)) continue;
+        try {
+          await client.del(`${dir}/${other}`);
+          pruned += 1;
+        } catch (error) {
+          log.warn('清理旧归档失败（保留待下次）', { name: other, message: error.message });
+        }
+      }
+
+      state.lastArchive = {
+        day,
+        name,
+        at: now().toISOString(),
+        sha256: digest,
+        bytes,
+        records,
+        verified: true,
+        pruned,
+        error: null,
+      };
+      saveState();
+
+      log.info('归档上传成功', { name, records, bytes, pruned, ms: Date.now() - startedAt, sha: digest.slice(0, 8) });
+      return { ok: true, name, records, bytes, sha256: digest, verified: true, pruned };
+    } catch (error) {
+      state.lastArchive = {
+        ...(state.lastArchive ?? {}),
+        day,
+        name,
+        at: now().toISOString(),
+        verified: false,
+        error: { code: error?.code ?? 'ARCHIVE_PUSH_FAILED', message: error?.message ?? String(error) },
+      };
+      saveState();
+      log.error('归档上传失败（下次启动再试）', { name, code: error?.code ?? null, message: error?.message ?? String(error) });
+      return { ok: false, name, error: state.lastArchive.error };
+    } finally {
+      state.archivePushing = false;
+    }
+  }
+
   // ---------------------------------------------------------------- 云端读取（含校验）
 
   function normalizeKey(key) {
@@ -549,6 +665,8 @@ export function createSync(options = {}) {
     state.stopped = false;
     unsubscribe = store.onChange(() => schedulePush('modify'));
     tick(); // 启动即补当前小时槽位（如果窗口内且没推过）
+    // 每次启动都检查一次“今天的归档传过没有”：传过就跳过，没传过就传。
+    void pushArchive();
     state.ticker = setInterval(tick, 30_000);
     if (typeof state.ticker.unref === 'function') state.ticker.unref();
     log.info('同步已启动', {
@@ -606,6 +724,11 @@ export function createSync(options = {}) {
         error: state.lastError,
       },
       runtime: { pushing: state.pushing, queued: state.queued, suppressed: state.suppress },
+      archive: {
+        dir: `${root}/${ARCHIVE_DIR}`,
+        pushing: state.archivePushing,
+        last: state.lastArchive,
+      },
       counters: { ...state.counters },
     };
   }
@@ -615,6 +738,7 @@ export function createSync(options = {}) {
     stop,
     push,
     pushNow: (reason) => push(reason),
+    pushArchive,
     schedulePush,
     tick,
     pull,

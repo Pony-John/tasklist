@@ -84,13 +84,58 @@
 
 /* 一级：分组名。全站最大号字 + 最重字重，且落在色带上 */
 .card__title {
-  font-size: var(--text-lg);
+  font-size: var(--text-card-title);
   font-weight: var(--fw-bold);
   letter-spacing: -0.01em;
   color: var(--tone-ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 图标位 + 标题排一行：图标是固定的"插槽"，没选图标时显示一个很轻的＋，
+   这样各张卡片的标题左边永远同宽，不会因为有没有图标而左右跳。 */
+.card__titleline {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.card__icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-2);
+  background: var(--tone-veil);
+  font-family: var(--font-emoji);
+  font-size: 16px;
+  line-height: 1;
+  color: var(--tone-ink);
+  cursor: pointer;
+  transition: background-color 0.12s ease, transform 0.12s ease;
+}
+
+/* 空图标：只留下一个提示性的加号，别抢标题的注意力 */
+.card__icon[data-empty="1"] {
+  font-family: var(--font-sans);
+  font-size: 15px;
+  font-weight: var(--fw-medium);
+  opacity: 0.5;
+}
+
+.card__icon:hover {
+  background: var(--bg);
+  opacity: 1;
+  transform: scale(1.04);
+}
+
+.card__icon:active {
+  transform: scale(0.96);
 }
 
 /* 二级：计数与最近日期。比标题小 5px、轻两档，透明度再压一档 */
@@ -446,28 +491,392 @@
   grid-column: 1 / -1;
 }
 
-/* ---------- 回收站（卡片底部） ---------- */
+/* ---------- 已完成折叠区（卡片最下方） ----------
+   它接在未完成列表之后，用一条细线断开，默认收起。
+   展开/收起靠 data-open，内容只在展开时渲染，所以收起状态下不占高度、也不影响性能。
+   按钮本体 36px 高（--hit），比视觉上的那行小字大一圈：好点，但看着轻。 */
 
-.trash {
-  border-top: 1px dashed var(--line);
-  padding: var(--space-2) var(--space-3);
+.done {
+  margin-top: var(--space-2);
+  padding: 0 var(--space-2) var(--space-1);
+  border-top: 1px solid var(--line);
 }
 
-.trash summary {
-  cursor: pointer;
-  font-size: var(--text-xs);
+.done__toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: var(--hit);
+  padding: 0 var(--space-1);
+  border: 0;
+  border-radius: var(--radius-2);
+  background: transparent;
   color: var(--fg-muted);
+  font-size: var(--text-xs);
+  font-weight: var(--fw-medium);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
 }
 
-.trash summary:hover {
+.done__toggle:hover {
+  background: var(--bg-subtle);
   color: var(--fg);
 }
 
-.trash-list {
+/* 三角箭头：收起时朝右，展开时转 90° 朝下 */
+.done__chevron {
+  flex: none;
+  width: 0;
+  height: 0;
+  border-left: 5px solid currentColor;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  transition: transform 0.16s ease;
+}
+
+.done[data-open="true"] .done__chevron {
+  transform: rotate(90deg);
+}
+
+.done__list {
   display: flex;
   flex-direction: column;
   gap: var(--task-gap);
-  margin-top: var(--space-2);
+  padding-bottom: var(--space-1);
+}
+
+/* 折叠区里的条目不再拖拽，光标也就别装成"能拖" */
+.done__list .task {
+  cursor: default;
+}
+
+/* 刚打勾的那 0.4 秒：先原地划线，再轻轻压一下，告诉用户"它要被收走了" */
+.task.is-checking {
+  animation: task-check 240ms ease;
+}
+
+@keyframes task-check {
+  0% { transform: scale(1); }
+  35% { transform: scale(0.985); }
+  100% { transform: scale(1); }
+}
+
+/* ---------- 顶栏的回收站入口 ----------
+   软删除是全局的一件事，所以入口放在"已连接"右边，
+   一眼能看到总共有多少条等着处理；卡片里不再各自挂一个回收站。 */
+
+.trash-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 32px;
+  padding: 0 var(--space-2);
+  border: 1px solid transparent;
+  border-radius: var(--radius-2);
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: var(--text-sm);
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.trash-entry:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+
+.trash-entry__label {
+  white-space: nowrap;
+}
+
+.trash-entry__count {
+  min-width: 20px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-active);
+  color: var(--fg-muted);
+  font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+/* 没有删除项时把计数胶囊调淡，避免"0"也抢注意力 */
+.trash-entry[data-empty="1"] .trash-entry__count {
+  background: transparent;
+  color: var(--fg-faint);
+}
+
+/* ---------- 回收站浮层 ---------- */
+
+.trash-pop {
+  position: fixed;
+  z-index: var(--z-pop);
+  display: flex;
+  flex-direction: column;
+  width: min(360px, calc(100vw - 24px));
+  max-height: 60vh;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-2);
+  background: var(--bg);
+  box-shadow: var(--shadow-2);
+  animation: pop-in 140ms var(--ease-sort);
+}
+
+.trash-pop__head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-2) var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--line);
+}
+
+.trash-pop__title {
+  flex: 1;
+  font-size: var(--text-sm);
+  font-weight: var(--fw-semibold);
+}
+
+.trash-pop__count {
+  min-width: 20px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-hover);
+  color: var(--fg-muted);
+  font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.trash-pop__close,
+.emoji-pop__close {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-1);
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.trash-pop__close:hover,
+.emoji-pop__close:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+
+.trash-pop__list {
+  overflow-y: auto;
+  padding: var(--space-1) 0;
+}
+
+.trash-pop__empty {
+  padding: var(--space-4) var(--space-3);
+  font-size: var(--text-sm);
+  color: var(--fg-faint);
+  text-align: center;
+}
+
+.trash-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--line);
+}
+
+.trash-row:last-child {
+  border-bottom: 0;
+}
+
+.trash-row__body {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.trash-row__title {
+  font-size: var(--text-sm);
+  font-weight: var(--fw-medium);
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-decoration: line-through;
+  text-decoration-color: var(--fg-faint);
+}
+
+.trash-row__meta {
+  font-size: var(--text-2xs);
+  color: var(--fg-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- 分组图标选择面板（本地 emoji 资源） ---------- */
+
+.emoji-pop {
+  position: fixed;
+  z-index: var(--z-emoji);
+  display: flex;
+  flex-direction: column;
+  width: min(330px, calc(100vw - 24px));
+  max-height: 400px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-2);
+  background: var(--bg);
+  box-shadow: var(--shadow-2);
+  animation: pop-in 140ms var(--ease-sort);
+}
+
+.emoji-pop__head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-2) var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--line);
+}
+
+.emoji-pop__title {
+  flex: 1;
+  font-size: var(--text-sm);
+  font-weight: var(--fw-semibold);
+}
+
+.emoji-pop__scroll {
+  overflow-y: auto;
+  padding: var(--space-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.emoji-pop__group-label {
+  margin-bottom: 2px;
+  font-size: var(--text-2xs);
+  letter-spacing: 0.04em;
+  color: var(--fg-faint);
+}
+
+.emoji-pop__grid {
+  display: grid;
+  grid-template-columns: repeat(10, 1fr);
+  gap: 2px;
+}
+
+.emoji-pop__item {
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-1);
+  background: transparent;
+  font-family: var(--font-emoji);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.emoji-pop__item:hover {
+  background: var(--bg-hover);
+}
+
+.emoji-pop__item[data-selected="1"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.emoji-pop__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-2) var(--space-3);
+  border-top: 1px solid var(--line);
+}
+
+.emoji-pop__hint {
+  font-size: var(--text-2xs);
+  color: var(--fg-faint);
+}
+
+/* ---------- 就地撤销按钮（1.5 秒倒计时圈） ----------
+   它贴着刚被操作的那一行出现，1.5 秒后自己消失 = 默认接受。
+   鼠标悬停时圈会停住（见 undo.js 的 data-paused），因为想撤销的人不该被秒表催。 */
+
+.undo {
+  position: fixed;
+  z-index: var(--z-undo);
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: var(--shadow-2);
+  cursor: pointer;
+  animation: undo-in 160ms var(--ease-sort);
+}
+
+.undo__ring-wrap {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.undo__track {
+  fill: none;
+  stroke: var(--line);
+  stroke-width: 2;
+}
+
+/* 环的轨迹长 120（≈2πr），从 0 走到 120 就是"时间被抽走一圈" */
+.undo__ring {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2;
+  stroke-dasharray: 120;
+  stroke-dashoffset: 0;
+  animation-name: undo-unwind;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+}
+
+.undo[data-paused="1"] .undo__ring {
+  animation-play-state: paused;
+}
+
+.undo__label {
+  position: relative;
+  z-index: 1;
+  font-size: var(--text-xs);
+  font-weight: var(--fw-semibold);
+  letter-spacing: 0.02em;
+}
+
+@keyframes undo-unwind {
+  from { stroke-dashoffset: 0; }
+  to { stroke-dashoffset: 120; }
+}
+
+@keyframes undo-in {
+  from { opacity: 0; transform: scale(0.86); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes pop-in {
+  from { opacity: 0; transform: translateY(-4px) scale(0.98); }
+  to { opacity: 1; transform: none; }
 }
 
 /* ---------- 弹窗 ---------- */

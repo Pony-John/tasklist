@@ -41,6 +41,7 @@ export const DEFAULT_SERVER = Object.freeze({
   host: '127.0.0.1',
   port: 8787,
   dataFile: 'data/tasks.json',
+  archiveFile: 'data/archive.json',
   syncStateFile: 'data/sync-state.json',
   lockFile: 'data/server.lock',
   singleInstance: true,
@@ -152,6 +153,7 @@ export function loadConfig(options = {}) {
     dataFile: readFlag(argv, 'data')
       ?? readText(env.TASK_DATA, undefined)
       ?? readText(fileServer.dataFile, DEFAULT_SERVER.dataFile),
+    archiveFile: readText(fileServer.archiveFile, DEFAULT_SERVER.archiveFile),
     syncStateFile: readText(fileServer.syncStateFile, DEFAULT_SERVER.syncStateFile),
     lockFile: readText(fileServer.lockFile, DEFAULT_SERVER.lockFile),
     singleInstance: readBool(fileServer.singleInstance, DEFAULT_SERVER.singleInstance),
@@ -228,6 +230,7 @@ export function loadConfig(options = {}) {
     server: {
       ...server,
       dataFile: path.resolve(root, server.dataFile),
+      archiveFile: path.resolve(root, server.archiveFile),
       syncStateFile: path.resolve(root, server.syncStateFile),
       lockFile: path.resolve(root, server.lockFile),
     },
@@ -243,7 +246,7 @@ export function loadConfig(options = {}) {
 export function describeConfig(config) {
   const { sync, server, log } = config;
   return {
-    server: { host: server.host, port: server.port, dataFile: server.dataFile, lockFile: server.lockFile },
+    server: { host: server.host, port: server.port, dataFile: server.dataFile, archiveFile: server.archiveFile, lockFile: server.lockFile },
     log: { level: log.level, dir: log.dir, keepDays: log.keepDays, console: log.console },
     sync: {
       enabled: sync.enabled,

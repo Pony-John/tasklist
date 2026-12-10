@@ -3,29 +3,52 @@
  *
  * 这里做三件事：
  *   1. 事件委托：整个页面只有一个 click 监听，靠 data-action 分发。
- *   2. 流程编排：需要弹窗的动作（新建、编辑、挂起）在这里组织。
- *   3. 界面状态：当前选中分组、主题。这些不属于后端事实，所以不放 store。
+ *   2. 流程编排：需要弹窗、动画、撤销的动作（新建、编辑、挂起、完成、删除）在这里组织。
+ *   3. 界面状态：主题、哪些分组的已完成区是展开的。这些不属于后端事实，所以不放 store。
+ *
+ * 一条重要的约定：数据以服务端为准，动作一发出就立刻重拉 /state。
+ * 但“完成”是个例外——为了让用户先看见“打勾、划线”，再看见它飞进折叠区，
+ * 重绘会被人为挂起 0.4 秒（pendingDone），数据其实早已落库。
  */
 
 import * as actions from './core/actions.js';
 import * as store from './core/store.js';
-import { groupById, orderedGroupIds, orderedTaskIds, sortedGroups, deletedTasksOf, tasksOf } from './core/selectors.js';
+import {
+  allDeletedTasks,
+  deletedTasksOf,
+  doneTaskIds,
+  groupById,
+  orderedGroupIds,
+  orderedTaskIds,
+  sortedGroups,
+  tasksOf,
+} from './core/selectors.js';
 import { render } from './ui/view.js';
 import { askConfirm, askForm } from './ui/dialog.js';
 import { toast } from './ui/toast.js';
 import { enableDnd } from './ui/dnd.js';
+import { openEmojiPicker, closeEmojiPicker } from './ui/emoji.js';
+import { showUndo } from './ui/undo.js';
+import { openTrashPanel, closeTrashPanel, isTrashPanelOpen } from './ui/trash.js';
 
 const THEMES = ['light', 'dark', 'contrast'];
 const THEME_KEY = 'tasklist.theme';
+const DONE_OPEN_KEY = 'tasklist.doneOpen';
+const DONE_MOVE_DELAY = 400;   // 打勾之后停留 0.4 秒，再挪进折叠区
 
 const ui = {
   theme: loadTheme(),
+  doneOpen: loadDoneOpen(),
+  pendingDone: new Map(),      // taskId → { timer, groupId, before, rect }
 };
+
+/** 回收站浮层开着时，这个函数用来就地刷新列表（关掉就置空） */
+let trashRefresh = null;
 
 // ---------------------------------------------------------------- 启动
 
 document.documentElement.dataset.theme = ui.theme;
-store.subscribe(draw);
+store.subscribe(() => { if (ui.pendingDone.size === 0) draw(); });
 enableDnd({ onTaskDrop: handleTaskDrop, onGroupDrop: handleGroupDrop });
 document.addEventListener('click', onClick);
 
@@ -35,7 +58,26 @@ boot();
 // ---------------------------------------------------------------- 渲染与连接
 
 function draw() {
-  render({ state: store.getState(), ui });
+  const state = store.getState();
+  render({ state, ui });
+  updateTrashBadge(state);
+}
+
+function updateTrashBadge(state) {
+  const count = allDeletedTasks(state).length;
+  const badge = document.getElementById('trash-count');
+  if (badge) badge.textContent = String(count);
+  const entry = document.getElementById('trash-entry');
+  if (entry) {
+    if (count === 0) entry.dataset.empty = '1';
+    else delete entry.dataset.empty;
+  }
+  // 回收站浮层开着的时候，数量变了就同步刷新列表；关掉了就把刷新句柄丢掉
+  if (isTrashPanelOpen()) {
+    if (trashRefresh) trashRefresh();
+  } else {
+    trashRefresh = null;
+  }
 }
 
 function setConn(state, text) {
@@ -99,6 +141,18 @@ function onClick(event) {
       guard(() => deleteGroupFlow(id));
       return;
 
+    case 'pick-icon':
+      pickIconFlow(id, trigger);
+      return;
+
+    case 'open-trash':
+      toggleTrashPanel(trigger);
+      return;
+
+    case 'toggle-done':
+      toggleDoneSection(id);
+      return;
+
     case 'new-task':
       guard(() => newTaskFlow(trigger.dataset.groupId ?? '0'));
       return;
@@ -127,6 +181,7 @@ function onClick(event) {
       return;
 
     case 'restore-task':
+      // 卡片里已经没有删除项了，这条留给以后的入口复用
       guard(async () => {
         await actions.restoreTask(id);
         toast('已撤销删除');
@@ -135,6 +190,68 @@ function onClick(event) {
 
     default:
   }
+}
+
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') closeEmojiPicker();
+});
+
+// ---------------------------------------------------------------- 分组图标
+
+/** 点帽子前面的图标位：弹出本地 emoji 面板，选完立刻写进 group.style.icon */
+function pickIconFlow(groupId, anchor) {
+  const group = groupById(store.getState(), groupId);
+  if (!group) return;
+  const current = group.style?.icon ?? null;
+
+  openEmojiPicker({
+    anchor,
+    current,
+    onPick: (emoji) => guard(async () => {
+      await actions.updateGroup(group.group_id, { style: { icon: emoji } });
+    }),
+    onClear: () => guard(async () => {
+      await actions.updateGroup(group.group_id, { style: { icon: null } });
+    }),
+  });
+}
+
+// ---------------------------------------------------------------- 回收站
+
+function toggleTrashPanel(anchor) {
+  if (isTrashPanelOpen()) {
+    closeTrashPanel();
+    trashRefresh = null;
+    return;
+  }
+
+  const panel = openTrashPanel({
+    anchor,
+    getRows: () => {
+      const state = store.getState();
+      return allDeletedTasks(state).map((task) => ({
+        task,
+        groupName: groupById(state, task.group_id)?.name ?? '未知分组',
+      }));
+    },
+    onRestore: (taskId, refreshList) => {
+      guard(async () => {
+        await actions.restoreTask(taskId);
+        refreshList();
+        toast('已撤销删除');
+      });
+    },
+  });
+  trashRefresh = panel ? panel.refresh : null;
+}
+
+// ---------------------------------------------------------------- 已完成折叠区
+
+function toggleDoneSection(groupId) {
+  if (ui.doneOpen.has(groupId)) ui.doneOpen.delete(groupId);
+  else ui.doneOpen.add(groupId);
+  saveDoneOpen();
+  draw();
 }
 
 // ---------------------------------------------------------------- 分组流程
@@ -237,7 +354,7 @@ async function deleteGroupFlow(id) {
   const confirmed = await askConfirm({
     title: `删除分组「${group.name}」？`,
     message: hasTrash
-      ? `组内已没有未删除任务，但回收站里还有 ${trash.length} 项。删除分组会把它们一并永久清除，无法撤销。`
+      ? `组内已没有未删除任务，但回收站里还有 ${trash.length} 项。删除分组会把它们一并永久清除（已先抄进归档文件），无法撤销。`
       : '这个分组是空的，删除后不可撤销。',
     confirmText: hasTrash ? '连回收站一起删除' : '删除分组',
     danger: true,
@@ -312,12 +429,6 @@ async function editTaskFlow(id) {
   toast('已保存');
 }
 
-async function toggleTaskFlow(id) {
-  const task = store.getState().tasks.find((item) => item.task_id === id);
-  if (!task) return;
-  await actions.toggleDone(task);
-}
-
 async function suspendTaskFlow(id) {
   const task = store.getState().tasks.find((item) => item.task_id === id);
   if (!task) return;
@@ -334,13 +445,158 @@ async function suspendTaskFlow(id) {
   toast('已挂起');
 }
 
-async function deleteTaskFlow(id) {
-  await actions.removeTask(id);
-  toast('已删除，可撤销', {
-    actionLabel: '撤销',
-    timeout: 5000,
-    onAction: () => guard(() => actions.restoreTask(id)),
+// ---------------------------------------------------------------- 完成 / 取消完成
+
+async function toggleTaskFlow(id) {
+  const task = store.getState().tasks.find((item) => item.task_id === id);
+  if (!task) return;
+  if (task.status === 'done') return undoCompleteFlow(task);
+
+  const row = taskRowEl(id);
+  const rect = row?.getBoundingClientRect() ?? null;
+  const before = taskRects(task.group_id);
+
+  // 先不动重绘，把这一行当成“已经完成”的样子：打勾 + 划线 + 变淡
+  if (row) {
+    row.dataset.status = 'done';
+    row.classList.add('is-checking');
+  }
+
+  // 记住它原来的状态：挂起的任务被点完成，撤销时要退回“挂起”而不是“待办”
+  const prevStatus = task.status;
+  const prevReason = task.suspend_reason ?? null;
+
+  const token = { timer: null, groupId: task.group_id, before, rect, prevStatus, prevReason };
+  ui.pendingDone.set(task.task_id, token);
+
+  try {
+    // 数据立刻落库；界面重绘被 pendingDone 挂着
+    await actions.setTaskStatus(task.task_id, 'done');
+  } catch (error) {
+    ui.pendingDone.delete(task.task_id);
+    if (row) {
+      row.dataset.status = task.status;
+      row.classList.remove('is-checking');
+    }
+    throw error;
+  }
+
+  // 0.4 秒后：展开该组的已完成区 → 重绘 → 让这一条从旧位置飞进折叠区
+  token.timer = setTimeout(() => {
+    ui.pendingDone.delete(task.task_id);
+    ui.doneOpen.add(task.group_id);
+    saveDoneOpen();
+    draw();
+    playTaskFlip(before, task.task_id);
+  }, DONE_MOVE_DELAY);
+
+  // 撤销按钮在“刚点过的那一条旁边”，1.5 秒后自动消失
+  showUndo({
+    rect,
+    onUndo: () => guard(async () => {
+      const pending = ui.pendingDone.get(task.task_id);
+      if (pending?.timer) clearTimeout(pending.timer);
+      ui.pendingDone.delete(task.task_id);
+      const beforeRects = taskRects(task.group_id);
+      // 退回点击前的状态（原先是挂起，就还是挂起，原因也照旧）
+      await actions.setTaskStatus(
+        task.task_id,
+        token.prevStatus === 'done' ? 'normal' : token.prevStatus,
+        token.prevReason,
+      );
+      playTaskFlip(beforeRects);
+      toast('已取消完成');
+    }),
   });
+}
+
+/** 已完成的条目被再点一下：退回未完成（可直接看到它回到列表里） */
+async function undoCompleteFlow(task) {
+  // 如果它还在那 0.4 秒的等待里，先把定时器掐掉，否则稍后还会被塞进折叠区
+  const pending = ui.pendingDone.get(task.task_id);
+  if (pending?.timer) clearTimeout(pending.timer);
+  ui.pendingDone.delete(task.task_id);
+
+  const before = taskRects(task.group_id);
+  await actions.setTaskStatus(task.task_id, 'normal');
+  playTaskFlip(before);
+  toast('已取消完成');
+}
+
+// ---------------------------------------------------------------- 删除 / 撤销删除
+
+async function deleteTaskFlow(id) {
+  const task = store.getState().tasks.find((item) => item.task_id === id);
+  if (!task) return;
+
+  const rect = taskRowEl(id)?.getBoundingClientRect() ?? null;
+  const before = taskRects(task.group_id);
+
+  await actions.removeTask(id);
+  playTaskFlip(before);   // 剩下的行平滑上移，补上空出来的位置
+
+  showUndo({
+    rect,
+    onUndo: () => guard(async () => {
+      await actions.restoreTask(id);
+      toast('已撤销删除');
+    }),
+  });
+}
+
+// ---------------------------------------------------------------- 行位置动画（FLIP）
+
+/** 记下某张卡片里所有任务行的位置（含折叠区里的已完成行） */
+function taskRects(groupId) {
+  const card = document.querySelector(`.card[data-group-id="${CSS.escape(groupId)}"]`);
+  const map = new Map();
+  if (!card) return map;
+  for (const row of card.querySelectorAll('[data-task-id]')) {
+    map.set(row.dataset.taskId, row.getBoundingClientRect());
+  }
+  return map;
+}
+
+function taskRowEl(taskId) {
+  return document.querySelector(`.card [data-task-id="${CSS.escape(taskId)}"]`);
+}
+
+/**
+ * FLIP：只给“位置变了”的行补一段“从旧位置滑到新位置”的动画。
+ * 被打勾的那一条额外淡入，读起来就是“它被吸进折叠区了”。
+ */
+function playTaskFlip(before, movedId = null) {
+  if (!before || before.size === 0) return;
+  const cs = getComputedStyle(document.documentElement);
+  const duration = cs.getPropertyValue('--motion-sort').trim() || '220ms';
+  const ease = cs.getPropertyValue('--ease-sort').trim() || 'cubic-bezier(0.2, 0.9, 0.3, 1)';
+
+  const touched = [];
+  for (const [id, rect] of before) {
+    const row = document.querySelector(`.card [data-task-id="${CSS.escape(id)}"]`);
+    if (!row) continue;
+    const now = row.getBoundingClientRect();
+    const dx = rect.left - now.left;
+    const dy = rect.top - now.top;
+    if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) continue;
+
+    row.style.transition = 'none';
+    row.style.transform = `translate(${dx}px, ${dy}px)`;
+    row.getBoundingClientRect();                  // 强制回流，让反向位移先生效
+    row.style.transition = `transform ${duration} ${ease}`;
+    row.style.transform = '';
+    if (id === movedId) row.classList.add('is-arriving');
+    touched.push(row);
+  }
+
+  setTimeout(() => {
+    for (const row of touched) {
+      if (!row.isConnected) continue;
+      row.style.transition = '';
+      row.style.transform = '';
+      row.classList.remove('is-arriving');
+    }
+  }, 520);
 }
 
 // ---------------------------------------------------------------- 拖拽落点
@@ -351,15 +607,16 @@ function handleTaskDrop({ taskId, toGroupId, index }) {
     const task = state.tasks.find((item) => item.task_id === taskId);
     if (!task) return;
 
-    // 先算出目标顺序，再判断是否真的变化，避免无意义的请求与重绘
-    const ids = orderedTaskIds(state, toGroupId).filter((id) => id !== taskId);
-    const at = Math.max(0, Math.min(index, ids.length));
-    ids.splice(at, 0, taskId);
+    // 先算出目标顺序，再判断是否真的变化，避免无意义的请求与重绘。
+    // 注意：这里只排「未完成的行」，提交时再把已完成补在尾部（后端也是这个顺序）。
+    const activeIds = orderedTaskIds(state, toGroupId).filter((id) => id !== taskId);
+    const at = Math.max(0, Math.min(index, activeIds.length));
+    activeIds.splice(at, 0, taskId);
 
     if (task.group_id === toGroupId) {
       const current = orderedTaskIds(state, toGroupId);
-      if (current.join('|') === ids.join('|')) return;
-      await actions.reorderTasks(toGroupId, ids);
+      if (current.join('|') === activeIds.join('|')) return;
+      await actions.reorderTasks(toGroupId, [...activeIds, ...doneTaskIds(state, toGroupId)]);
       return;
     }
 
@@ -392,4 +649,23 @@ function cycleTheme() {
   document.documentElement.dataset.theme = next;
   localStorage.setItem(THEME_KEY, next);
   toast(`主题：${next}`);
+}
+
+// ---------------------------------------------------------------- 界面状态持久化
+
+function loadDoneOpen() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(DONE_OPEN_KEY) ?? '[]');
+    return new Set(Array.isArray(raw) ? raw.filter((id) => typeof id === 'string') : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveDoneOpen() {
+  try {
+    localStorage.setItem(DONE_OPEN_KEY, JSON.stringify([...ui.doneOpen]));
+  } catch {
+    /* 存不下就算了，只是下次得重新展开 */
+  }
 }

@@ -10,7 +10,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createStore, StoreError, INBOX_ID, TONE_COUNT, localISO, normalizeDueAt } from './store.mjs';
+import { createStore, StoreError, INBOX_ID, TONE_COUNT, localISO, normalizeDueAt, KEEP_DELETED, KEEP_COMPLETED } from './store.mjs';
+import { createArchive } from './archive.mjs';
 import { createServer } from './api.mjs';
 import { acquireLock, LockError } from './lock.mjs';
 import { createSync } from './sync.mjs';
@@ -22,9 +23,13 @@ function workspace(options = {}) {
   const file = path.join(dir, 'tasks.json');
   let cursor = new Date(2026, 11, 4, 9, 0, 0).getTime();
   const clock = () => { cursor += 1000; return new Date(cursor); };
-  const store = createStore({ file, clock, autosaveMs: 0, ...options });
+  const archiveFile = path.join(dir, 'archive.json');
+  const archive = createArchive({ file: archiveFile, clock });
+  const store = createStore({ file, clock, autosaveMs: 0, archive, ...options });
   return {
     store,
+    archive,
+    archiveFile,
     file,
     dir,
     dispose() {
@@ -590,7 +595,139 @@ test('replaceAll：替换前留备份、schema 过新时原文件不动', () => 
   }
 });
 
-// ---------------------------------------------------------------- 云端快照（内存假客户端）
+// ---------------------------------------------------------------- 长尾归档
+
+test(`归档：回收站超过 ${KEEP_DELETED} 条，最旧的移进 archive.json，主文件只留最近 30 条`, () => {
+  const ws = workspace();
+  try {
+    const titles = [];
+    for (let i = 1; i <= KEEP_DELETED + 5; i += 1) {
+      const task = ws.store.createTask({ title: `T${i}` });
+      titles.push(task.task_id);
+      ws.store.deleteTask(task.task_id);
+    }
+
+    const snap = ws.store.snapshot();
+    const dead = snap.tasks.filter((task) => task.deleted_at);
+    assert.equal(dead.length, KEEP_DELETED, '主文件里只保留最近 30 条软删除');
+    assert.deepEqual(dead.map((task) => task.title), Array.from({ length: KEEP_DELETED }, (_, index) => `T${index + 6}`),
+      '保留的应是最新的 30 条（T6..T35）');
+
+    const stats = ws.archive.stats();
+    assert.equal(stats.records, 5, '溢出的 5 条应进归档');
+    const records = ws.archive.records(10, 'deleted');
+    assert.deepEqual(records.map((item) => item.task.title), ['T5', 'T4', 'T3', 'T2', 'T1'].slice(0, 5));
+    assert.equal(records[0].reason, 'deleted');
+    assert.equal(records[0].group_name, '收集箱');
+    assert.ok(records[0].source_at, '归档记录要带上删除时刻');
+    assert.ok(fs.existsSync(ws.archiveFile), '归档要真的落盘');
+    assert.deepEqual(ws.store.validate(), []);
+  } finally { ws.dispose(); }
+});
+
+test(`归档：已完成超过 ${KEEP_COMPLETED} 条，最旧的移进 archive.json`, () => {
+  const ws = workspace();
+  try {
+    const ids = [];
+    for (let i = 1; i <= KEEP_COMPLETED + 3; i += 1) {
+      const task = ws.store.createTask({ title: `D${i}` });
+      ids.push(task.task_id);
+      ws.store.setStatus(task.task_id, 'done');
+    }
+
+    const snap = ws.store.snapshot();
+    const done = snap.tasks.filter((task) => !task.deleted_at && task.status === 'done');
+    assert.equal(done.length, KEEP_COMPLETED, '主文件里只保留最近 30 条已完成');
+    assert.equal(ws.archive.stats().records, 3);
+    const records = ws.archive.records(10, 'completed');
+    assert.deepEqual(records.map((item) => item.task.title), ['D3', 'D2', 'D1']);
+    assert.equal(records[0].reason, 'completed');
+    assert.ok(records[0].source_at, '归档记录要带上完成时刻');
+    assert.deepEqual(ws.store.validate(), []);
+  } finally { ws.dispose(); }
+});
+
+test('已完成排在未完成任务之后：拖拽 index 只数未完成的行', () => {
+  const ws = workspace();
+  try {
+    const a = ws.store.createTask({ title: 'A' });
+    const b = ws.store.createTask({ title: 'B' });
+    const c = ws.store.createTask({ title: 'C' });
+    ws.store.setStatus(c.task_id, 'done');
+
+    const d = ws.store.createTask({ title: 'D' });
+    // 前端看到的“第 1 个位置”= A 和 B 之间；后端必须按同一套语义落位
+    ws.store.moveTask(d.task_id, INBOX_ID, 1);
+
+    const order = ws.store.listTasks({ group_id: INBOX_ID }).map((task) => task.title);
+    assert.deepEqual(order, ['A', 'D', 'B', 'C'], 'D 应落在 A 与 B 之间，C（已完成）仍在末尾');
+    assertSortedIndexes(ws.store, INBOX_ID);
+    assert.deepEqual(ws.store.validate(), []);
+    assert.equal(ws.store.getTask(a.task_id).sort_index, 1);
+    assert.equal(ws.store.getTask(b.task_id).sort_index, 3);
+  } finally { ws.dispose(); }
+});
+
+test('归档：删除分组时，组内回收站条目先抄进 archive.json 再永久清除', () => {
+  const ws = workspace();
+  try {
+    const group = ws.store.createGroup({ name: '临时' });
+    const one = ws.store.createTask({ title: '废物一', group_id: group.group_id });
+    const two = ws.store.createTask({ title: '废物二', group_id: group.group_id });
+    ws.store.deleteTask(one.task_id);
+    ws.store.deleteTask(two.task_id);
+
+    ws.store.deleteGroup(group.group_id);
+    assert.equal(ws.store.listGroups().some((item) => item.group_id === group.group_id), false);
+    const records = ws.archive.records(10, 'deleted');
+    assert.deepEqual(records.map((item) => item.task.title), ['废物二', '废物一']);
+    assert.equal(records[0].group_name, '临时', '分组名要留快照');
+  } finally { ws.dispose(); }
+});
+
+// ---------------------------------------------------------------- 归档上传
+
+test('sync：归档每天最多上传一次，上传后校验，云端只留一份', async () => {
+  const ws = workspace();
+  const client = memoryClient();
+  const stateFile = path.join(ws.dir, 'sync-state.json');
+  const sync = createSync({
+    store: ws.store,
+    config: SYNC_COPY,
+    client,
+    stateFile,
+    now: () => new Date(2026, 11, 10, 9, 0, 0),
+    archive: ws.archive,
+  });
+  try {
+    for (let i = 1; i <= KEEP_DELETED + 2; i += 1) {
+      const task = ws.store.createTask({ title: `T${i}` });
+      ws.store.deleteTask(task.task_id);
+    }
+    assert.equal(ws.archive.stats().records, 2);
+
+    // 云端先放一份昨天的旧归档，用来验证“只留一份”
+    client.files.set('task-backup/archive/2026_12_09.json', '{"records":[]}');
+
+    const first = await sync.pushArchive();
+    assert.equal(first.ok, true);
+    assert.equal(first.name, '2026_12_10.json');
+    assert.equal(first.verified, true, '上传后要读回来比对 sha256');
+    assert.equal(client.files.has('task-backup/archive/2026_12_10.json'), true);
+    assert.equal(client.files.has('task-backup/archive/2026_12_09.json'), false, '旧版本要删掉');
+
+    const again = await sync.pushArchive();
+    assert.equal(again.skipped, 'already-today', '今天已经传过就不再传');
+    assert.equal(sync.status().archive.last.verified, true);
+
+    const forced = await sync.pushArchive({ force: true });
+    assert.equal(forced.ok, true, '手动催传要能覆盖');
+  } finally {
+    await sync.stop({ finalPush: false });
+    ws.dispose();
+  }
+});
+
 
 const SYNC_COPY = {
   remoteRoot: 'task-backup',

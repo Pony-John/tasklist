@@ -63,6 +63,12 @@ export async function restoreTask(id) {
   return refresh();
 }
 
+/** 显式设置状态：完成 / 取消完成 / 恢复，都用它，语义比 toggle 明确 */
+export async function setTaskStatus(id, status, reason = null) {
+  await api.setStatus(id, status, reason);
+  return refresh();
+}
+
 /** 完成 / 取消完成：一个按钮两种含义 */
 export async function toggleDone(task) {
   const next = task.status === 'done' ? 'normal' : 'done';
