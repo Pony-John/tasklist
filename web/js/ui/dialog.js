@@ -6,12 +6,16 @@
  */
 
 import { el } from './dom.js';
+import { buildSwatchField } from './swatches.js';
 
 function host() {
   return document.getElementById('dialog');
 }
 
 function buildField(field) {
+  // 色卡不是浏览器原生控件，自己带一个隐藏 input 承载值（FormData 照旧能收）
+  if (field.type === 'swatches') return buildSwatchField(field).node;
+
   const id = `field-${field.name}`;
   let control;
 
@@ -88,7 +92,7 @@ export function askForm({ title, description = '', fields = [], submitText = '�
     if (dialog.open) dialog.close();
     dialog.showModal();
 
-    const first = form.querySelector('input, textarea, select');
+    const first = form.querySelector('input:not([type="hidden"]), textarea, select');
     first?.focus();
   });
 }

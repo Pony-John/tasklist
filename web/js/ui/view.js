@@ -7,11 +7,8 @@
  */
 
 import { el, clear } from './dom.js';
-import { activeTasksOf, doneTasksOf, sortedGroups, tasksOf } from '../core/selectors.js';
+import { activeTasksOf, doneTasksOf, sortedGroups } from '../core/selectors.js';
 import { formatDue } from './format.js';
-
-/** 计数与最近日期那一行先不显示（需求：这版不要这行信息）。代码留着，改回 true 即可 */
-const SHOW_META = false;
 
 export function render({ state, ui }) {
   const board = document.getElementById('board');
@@ -48,10 +45,17 @@ function toneOf(group) {
   return String(autoTone(group.group_id));
 }
 
+/** 数据里存的自定义色（#RRGGBB），没有就 null。它优先于色号 */
+function accentOf(group) {
+  const value = group.style?.accent;
+  return typeof value === 'string' && /^#[0-9a-fA-F]{6}$/.test(value) ? value : null;
+}
+
 // ---------------------------------------------------------------- 卡片
 
 function cardEl(state, group, ui) {
   const tone = toneOf(group);
+  const accent = accentOf(group);
   const active = activeTasksOf(state, group.group_id);
   const done = doneTasksOf(state, group.group_id);
   const doneOpen = Boolean(ui?.doneOpen?.has(group.group_id));
@@ -72,18 +76,6 @@ function cardEl(state, group, ui) {
         }),
         el('h2', { class: 'card__title', text: group.name, title: group.name }),
       ]),
-      SHOW_META
-        ? el('div', { class: 'card__meta' }, [
-            el('span', { class: 'card__stats', text: metaLine(state, group.group_id) }),
-            lastActivityOf(tasksOf(state, group.group_id))
-              ? el('span', {
-                  class: 'card__date',
-                  text: formatDue(lastActivityOf(tasksOf(state, group.group_id))),
-                  title: '该分组最近一次有变化的时间',
-                })
-              : null,
-          ])
-        : null,
     ]),
     el('div', { class: 'card__tools' }, [
       el('button', {
@@ -127,6 +119,8 @@ function cardEl(state, group, ui) {
       class: 'card',
       'data-group-id': group.group_id,
       'data-tone': tone,
+      'data-accent': accent ? '1' : null,
+      style: accent ? `--tone-accent: ${accent}` : null,
       draggable: 'true',
       'data-drag-kind': 'group',
       title: '拖动卡片可调整分组顺序',
@@ -147,29 +141,6 @@ function cardEl(state, group, ui) {
       ]),
     ],
   );
-}
-
-/** 分组最近一次变动的日期：取组内任务 created_at / completed_at 的最大值 */
-function lastActivityOf(tasks) {
-  let best = null;
-  for (const task of tasks) {
-    for (const stamp of [task.created_at, task.completed_at]) {
-      if (typeof stamp === 'string' && (best === null || stamp > best)) best = stamp;
-    }
-  }
-  return best === null ? null : best.slice(0, 10);
-}
-
-function metaLine(state, groupId) {
-  const alive = tasksOf(state, groupId);
-  const open = alive.filter((task) => task.status === 'normal').length;
-  const done = alive.filter((task) => task.status === 'done').length;
-  const suspended = alive.filter((task) => task.status === 'suspended').length;
-  const parts = [];
-  if (open > 0) parts.push(`${open} 待办`);
-  if (done > 0) parts.push(`${done} 完成`);
-  if (suspended > 0) parts.push(`${suspended} 挂起`);
-  return parts.length > 0 ? parts.join(' · ') : '空分组';
 }
 
 // ---------------------------------------------------------------- 已完成折叠区

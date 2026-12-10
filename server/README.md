@@ -128,7 +128,7 @@ const { ok, data, error } = await res.json();
 | 对象 | 字段 | 类型 / 值域 | 现状 |
 |---|---|---|---|
 | group | `tone` | `null`（自动）/ `1..8` 预设色号 | **已生效**：决定帽子底色、字色、描边 |
-| group | `accent` | `null` / `#RRGGBB` | 预留：自定义主色，覆盖预设色板 |
+| group | `accent` | `null` / `#RRGGBB` | **已生效**：自定义主色，存在时优先于 `tone`，帽子三色由前端 `color-mix` 兑出 |
 | group | `font_family` | `null` / ≤ 40 字符 | 预留：分组标题字体 |
 | group | `font_scale` | `0.8..1.5`，默认 `1` | 预留：整组字号倍率 |
 | group | `icon` | `null` / ≤ 16 字符 | 预留：标题前的小图标或短标记 |
@@ -142,7 +142,7 @@ const { ok, data, error } = await res.json();
 1. **写严格**。`PATCH` 的 `style` 只认上表字段：未知键报 `UNKNOWN_FIELD`，值越界报 `BAD_STYLE`，拒绝时不改任何数据。
 2. **写是部分合并**。只传 `{tone: 3}` 不会把 `accent`、`icon` 清空，前端不用回传全部字段。
 3. **读宽容**。手工改坏（`tone: 99`、`accent: "blue"`、塞了不认识的键）不会挡住启动：坏字段退回默认值、好字段保留，问题写进 `warnings()`（`BAD_STYLE` / `BAD_STYLE_FIELD`）。
-4. **`tone = null` 不是「没颜色」**，而是「交给前端按 `group_id` 稳定取色」：同一个分组永远同一个颜色，拖动、重排都不会变色。规则在 `web/js/ui/view.js` 的 `toneOf()`。
+4. **`tone = null` 不是「没颜色」**，而是「交给前端按 `group_id` 稳定取色」：同一个分组永远同一个颜色，拖动、重排都不会变色。规则在 `web/js/ui/view.js` 的 `toneOf()`；若 `accent` 有值则以 `accent` 为准（`accentOf()`）。
 5. **为什么现在就预留**。这些字段大多还没参与渲染，但结构先落下来，将来加字体、图标、折叠只改前端读法，不用再迁移数据文件，也不会出现「前端想要的字段后端不认」。
 6. **schema v1 → v2 只多了 `style`**：老文件加载时自动补默认值，不需要手工迁移。
 

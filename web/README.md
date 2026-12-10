@@ -52,6 +52,8 @@ node server/index.mjs
 | `js/ui/dnd.js` | 拖拽落点计算 | 换成拖拽库 |
 | `js/ui/emoji-data.js` | 本地 emoji 资源（8 类，纯字符串数组，不联网） | 想换图标集只改这里 |
 | `js/ui/emoji.js` | 分组图标的点选浮层 | 换成图标库 / 上传图片 |
+| `js/ui/palettes.js` | 色卡数据：7 个色组、每组 6~8 个色值 | 加配色方案只改这里 |
+| `js/ui/swatches.js` | 色卡控件 + 值换算（auto / tone / #hex） | 换成拾色器 / 调色盘 |
 | `js/ui/undo.js` | 1.5 秒倒计时圈的「就地撤销」按钮 | 换成 snackbar / 长按删除 |
 | `js/ui/trash.js` | 顶栏回收站浮层（列表 + 撤销） | 换成整页回收站 |
 | `js/ui/dom.js` | `el(tag, attrs, children)` 造节点 | 基本不用动 |
@@ -123,16 +125,26 @@ try {
 | 三级 | 任务名 | 14px / 500 / 与帽子同色系的 ink 色 |
 | 四级 | 任务日期、挂起原因、任务备注 | 11px / 400 / 最淡的一档灰 |
 
-原来那行「6 待办 · 2 完成 · 12月10日」按需求隐去了：代码还留在 `view.js` 里，`SHOW_META = false` 只是不渲染。想让它回来，改这一个常量即可（`metaLine()` 与 `lastActivityOf()` 都还在）。标题字号走 `--text-card-title`（19px），与顶栏/弹窗用的 `--text-lg`（17px）分开，调大小只动这一个 token。
+原来那行「6 待办 · 2 完成 · 12月10日」在 0.8.2 被**整段删掉**了（`metaLine()`、`lastActivityOf()`、`.card__meta` 系列样式一并清除）——它不是数据，只是渲染层现算的计数，所以后端没有对应代码可删。想重新加计数，应在 `core/selectors.js` 里派生、在 `view.js` 里新写一行，而不是去翻旧实现。标题字号走 `--text-card-title`（19px），与顶栏/弹窗用的 `--text-lg`（17px）分开，调大小只动这一个 token。
 
-**分组帽子**：卡片头部是一条通栏色带，色号来自**数据里的 `group.style.tone`**（`1..8`，见 `server/README.md` 的数据结构一节），不是按显示顺序临时算的——所以拖动、重排都不会让颜色跑到别的分组头上。`view.js` 的 `toneOf()` 是唯一取色入口：
+**分组帽子**：卡片头部是一条通栏色带，颜色由**数据里的 `group.style`** 决定，不是按显示顺序临时算的——所以拖动、重排都不会让颜色跑到别的分组头上。`view.js` 里两个取色入口：
 
-- 存了 `tone`：直接用这个色号；
-- `tone = null`（默认「自动」）：按 `group_id` 做一个稳定哈希取 `1..6`，同一分组永远同色。
+- `accentOf(group)`：若 `style.accent` 是 `#RRGGBB` 就用它，优先于色号；
+- `toneOf(group)`：否则用 `style.tone`（`1..8`）；`tone = null`（「自动」）则按 `group_id` 做稳定哈希取 `1..6`，同一分组永远同色。
 
-色板在 `tokens.css` 的 `--hat-1..8`（bg 底 / ink 字 / line 边），暗色主题各有一套深底亮字的版本。加第 9 色只需：补一组 `--hat-9-*` 和一条 `[data-tone="9"]` 映射，再把 `view.js` 的 `TONE_COUNT` 与设置弹窗的 `TONE_OPTIONS` 各加一项。在「设置」或「新建分组」里选颜色，写的是 `style.tone`，后端部分合并、越界拒绝。
+自定义色不需要为每种颜色写变量：卡片上带 `data-accent="1"` 和内联 `--tone-accent`，`components.css` 用 `color-mix` 现场兑出 `--tone-bg / --tone-ink / --tone-line`，掺色比例是 `tokens.css` 的 `--accent-tint-bg / -ink / -line`（亮色、暗色各一套）。也就是说，色卡里加多少种颜色都不用改 CSS。
 
-**style 里还有哪些预留位**：`accent`（自定义主色）、`font_family`（字体）、`font_scale`（字号倍率）、`collapsed`（默认折叠），任务上另有 `tone`、`font_scale`、`pin`。这些字段已经能存、能校验，但还没参与渲染——想用哪个，只改 `view.js` 读值 + `components.css` 消费，不需要动数据结构和迁移。`icon` 这一项本版已经用起来了，见下一节。
+**色卡（0.8.2 起）**：分组选色不再是文字下拉，而是弹窗里的一个色卡控件，分两层：
+
+- 上层是 7 个**色组**（`ui/palettes.js`）：预设（原来的 8 个手调色号）、柔雾、莫兰迪、中国传统、高饱和、大地、中性；
+- 下层是该组的色块网格，点一下选中（外圈双环表示当前选中），颜色名只做悬停提示，不占版面；
+- 最上面一个「自动」，值写 `auto`。
+
+取值只有三种，存进 `group.style` 后仍是一份极简数据：`auto` → `{tone:null, accent:null}`；`tone:N` → `{tone:N, accent:null}`；`#hex` → `{accent:'#hex', tone:null}`（`ui/swatches.js` 的 `colorPatch()` 负责换算，`colorValueOf()` 负责把已存的值反推成控件选中态）。加色组只需往 `PALETTES` 里加一项，不动 CSS、不动后端。
+
+色板在 `tokens.css` 的 `--hat-1..8`（bg 底 / ink 字 / line 边），暗色主题各有一套深底亮字的版本。加第 9 色号才需要：补一组 `--hat-9-*` 和一条 `[data-tone="9"]` 映射，再把 `view.js` 的 `TONE_COUNT` 调大。写库走后端部分合并、越界拒绝。
+
+**style 里还有哪些预留位**：`font_family`（字体）、`font_scale`（字号倍率）、`collapsed`（默认折叠），任务上另有 `tone`、`font_scale`、`pin`。这些字段已经能存、能校验，但还没参与渲染——想用哪个，只改 `view.js` 读值 + `components.css` 消费，不需要动数据结构和迁移。`icon`、`accent` 这两项本版已经用起来了。
 
 **排序动画**：分组拖拽时被拖的卡片留在原位当虚线空位（`.card.is-dragging`），周围的卡片用 FLIP 让位——先记矩形、移动 DOM、再反向位移到原位、下一帧归零并走缓动，所以松手前就能看到最终布局。时长与曲线来自 `tokens.css` 的 `--motion-sort` / `--ease-sort`（`220ms`，`cubic-bezier(0.2,0.9,0.3,1)`，快起慢停），改主题不用改 JS。Esc 取消会动画式还原。
 

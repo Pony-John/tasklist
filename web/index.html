@@ -5,10 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>极简任务清单</title>
   <!-- 顺序有讲究：tokens 必须最先加载，其余样式只引用它的变量 -->
-  <link rel="stylesheet" href="./css/tokens.css">
-  <link rel="stylesheet" href="./css/base.css">
-  <link rel="stylesheet" href="./css/layout.css">
-  <link rel="stylesheet" href="./css/components.css">
+  <!-- ?v= 是给缓存兜底的：即便某个浏览器忽略了 no-store，改版本号也能拿到新文件 -->
+  <link rel="stylesheet" href="./css/tokens.css?v=0.8.2">
+  <link rel="stylesheet" href="./css/base.css?v=0.8.2">
+  <link rel="stylesheet" href="./css/layout.css?v=0.8.2">
+  <link rel="stylesheet" href="./css/components.css?v=0.8.2">
 </head>
 <body>
   <header class="topbar">
@@ -31,6 +32,6 @@
   <dialog class="dialog" id="dialog"></dialog>
   <div class="toast-stack" id="toasts" aria-live="polite"></div>
 
-  <script type="module" src="./js/main.js"></script>
+  <script type="module" src="./js/main.js?v=0.8.2"></script>
 </body>
 </html>
