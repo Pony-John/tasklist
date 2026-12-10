@@ -9,7 +9,7 @@
 
 import * as actions from './core/actions.js';
 import * as store from './core/store.js';
-import { groupById, orderedGroupIds, orderedTaskIds, sortedGroups } from './core/selectors.js';
+import { groupById, orderedGroupIds, orderedTaskIds, sortedGroups, deletedTasksOf, tasksOf } from './core/selectors.js';
 import { render } from './ui/view.js';
 import { askConfirm, askForm } from './ui/dialog.js';
 import { toast } from './ui/toast.js';
@@ -215,16 +215,37 @@ async function deleteGroupFlow(id) {
   const group = groupById(store.getState(), id);
   if (!group) return;
 
+  const live = tasksOf(store.getState(), group.group_id);
+  const trash = deletedTasksOf(store.getState(), group.group_id);
+
+  // 组内还有未删除任务：后端本来就会拒绝（409）。
+  // 这里先讲清楚"为什么删不掉、该怎么办"，而不是弹一个误导人的"确定要删吗"。
+  if (live.length > 0) {
+    const done = live.filter((task) => task.status === 'done').length;
+    const doneText = done > 0 ? `（其中 ${done} 个已完成）` : '';
+    await askConfirm({
+      title: `「${group.name}」里还有 ${live.length} 个任务`,
+      message: `为避免误删，非空分组不能直接删除${doneText}，服务器的删除请求会被拒绝。请先把任务拖到别的分组，或在任务行点「删除」移进回收站。`,
+      confirmText: '知道了',
+      hideCancel: true,
+    });
+    return;
+  }
+
+  // 组内只剩回收站条目：会随分组一起永久清除，必须说清楚
+  const hasTrash = trash.length > 0;
   const confirmed = await askConfirm({
     title: `删除分组「${group.name}」？`,
-    message: '组内还有未删除的任务时会被拒绝。已软删除的任务会随组一起清除，无法撤销。',
-    confirmText: '删除分组',
+    message: hasTrash
+      ? `组内已没有未删除任务，但回收站里还有 ${trash.length} 项。删除分组会把它们一并永久清除，无法撤销。`
+      : '这个分组是空的，删除后不可撤销。',
+    confirmText: hasTrash ? '连回收站一起删除' : '删除分组',
     danger: true,
   });
   if (!confirmed) return;
 
   await actions.deleteGroup(id);
-  toast('已删除分组');
+  toast(hasTrash ? `已删除分组，并清除 ${trash.length} 项回收站记录` : '已删除分组');
 }
 
 // ---------------------------------------------------------------- 任务流程

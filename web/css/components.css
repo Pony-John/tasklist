@@ -36,6 +36,13 @@
   box-shadow: var(--shadow-card);
   overflow: hidden;
   transition: box-shadow 0.15s ease, border-color 0.15s ease;
+
+  /* 任务条目（气泡）的底色：把这张卡的帽子色兑进卡片底色。
+     同一组内所有条目同色系 → 看起来仍是一家人；圆角 + 间隙 → 每条又是独立一条。
+     用 color-mix 而不是写死色值，换主题/换帽子色都不用跟着改。 */
+  --task-bubble: color-mix(in srgb, var(--tone-bg) 24%, var(--bg));
+  --task-bubble-hover: color-mix(in srgb, var(--tone-bg) 40%, var(--bg));
+  --task-bubble-line: color-mix(in srgb, var(--tone-line) 45%, var(--bg));
 }
 
 .card:hover {
@@ -171,6 +178,7 @@
 .card__list {
   flex: 1;
   min-height: 64px;
+  padding: var(--space-2) var(--space-2) var(--space-3);
   border-top: 1px solid var(--line);
 }
 
@@ -196,9 +204,17 @@
   color: var(--fg);
 }
 
-/* ---------- 任务列表 ---------- */
+/* ---------- 任务列表 ----------
+   条目用「同色系浅底 + 圆角 + 间隙」分条：
+   颜色跟着本组帽子走，所以仍然是"这一组里的东西"；
+   圆角和留白把它变成一个独立的小容器，比横线分隔更清楚。
+   参照设计系统的两条规则：卡片内嵌套元素要用更小的圆角（14 → 10），
+   嵌套容器用填充色而不是再描一圈边（描边套描边会显得很吵）。 */
 
 .task-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--task-gap);
   border-top: 0;
 }
 
@@ -206,11 +222,14 @@
   display: flex;
   align-items: flex-start;
   gap: var(--space-2);
-  padding: 4px 10px;
-  border-bottom: 1px solid var(--line);
+  padding: 7px 10px 7px 8px;
+  border: 1px solid var(--task-bubble-line);
+  border-radius: var(--radius-task);
+  background: var(--bg-subtle);                    /* 不支持 color-mix 时的兜底 */
+  background: var(--task-bubble);
   user-select: none;
   cursor: grab;
-  transition: background-color 0.1s ease;
+  transition: background-color 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
 }
 
 .task:active {
@@ -221,12 +240,9 @@
   cursor: default;
 }
 
-.task:last-child {
-  border-bottom: 0;
-}
-
 .task:hover {
-  background: var(--bg-subtle);
+  background: var(--task-bubble-hover);
+  border-color: var(--tone-line);
 }
 
 .task[data-status="done"] {
@@ -234,8 +250,8 @@
 }
 
 .task[data-deleted="true"] {
-  opacity: 0.4;
-  border-bottom-style: dashed;
+  opacity: 0.45;
+  border-style: dashed;
 }
 
 .task.is-dragging {
@@ -341,7 +357,8 @@
   padding-top: 3px;
 }
 
-/* 四级：任务名。正文尺寸 + 中等字重，靠"比帽子轻、比备注重"定层级 */
+/* 四级：任务名。颜色跟随本组帽子（--tone-ink）：
+   既和分组标题呼应，又比正文灰更醒目；层级靠字号与字重，不靠撞色。 */
 .task__title {
   display: block;
   word-break: break-word;
@@ -349,6 +366,7 @@
   font-weight: var(--fw-medium);
   line-height: 1.45;
   color: var(--fg);
+  color: var(--tone-ink);
 }
 
 .task[data-status="done"] .task__title {
@@ -446,7 +464,10 @@
 }
 
 .trash-list {
-  margin-top: var(--space-1);
+  display: flex;
+  flex-direction: column;
+  gap: var(--task-gap);
+  margin-top: var(--space-2);
 }
 
 /* ---------- 弹窗 ---------- */

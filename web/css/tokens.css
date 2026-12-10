@@ -53,7 +53,11 @@
   --radius-1: 4px;
   --radius-2: 8px;
   --radius-3: 14px;
+  --radius-task: 10px;   /* 卡片内嵌套元素必须比卡片(14)小一档，视觉才成比例 */
   --radius-pill: 999px;
+
+  /* 任务条目的间距：靠留白分条，不靠分隔线 */
+  --task-gap: 6px;
 
   /* 可点区域：视觉 36px，热区不小于 36px（手指/鼠标都好点） */
   --hit: 36px;

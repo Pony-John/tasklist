@@ -94,9 +94,12 @@ export function askForm({ title, description = '', fields = [], submitText = '�
 }
 
 /**
- * @returns {Promise<boolean>} 确认 true，取消 false
+ * @param {{title:string, message?:string, confirmText?:string, danger?:boolean,
+ *          cancelText?:string, hideCancel?:boolean}} options
+ * hideCancel 用于「只是告知一件事」的弹窗：没有取消项，只有一个"知道了"。
+ * @returns {Promise<boolean>} 确认 true，取消/Esc false
  */
-export function askConfirm({ title, message = '', confirmText = '确定', danger = false }) {
+export function askConfirm({ title, message = '', confirmText = '确定', danger = false, cancelText = '取消', hideCancel = false }) {
   const dialog = host();
 
   return new Promise((resolve) => {
@@ -115,12 +118,12 @@ export function askConfirm({ title, message = '', confirmText = '确定', danger
 
     dialog.replaceChildren();
 
-    const cancel = el('button', { type: 'button', class: 'btn btn--quiet', text: '取消' });
+    const cancel = el('button', { type: 'button', class: 'btn btn--quiet', text: cancelText });
     const confirm = el('button', { type: 'submit', class: danger ? 'btn btn--danger' : 'btn btn--primary', text: confirmText });
     const form = el('form', { class: 'dialog__form' }, [
       el('h3', { class: 'dialog__title', text: title }),
       message ? el('p', { class: 'dialog__desc', text: message }) : null,
-      el('div', { class: 'dialog__actions' }, [cancel, confirm]),
+      el('div', { class: 'dialog__actions' }, hideCancel ? [confirm] : [cancel, confirm]),
     ]);
 
     cancel.addEventListener('click', () => finish(false));
