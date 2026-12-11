@@ -224,10 +224,11 @@
 }
 
 .task {
+  position: relative;
   display: flex;
   align-items: flex-start;
-  gap: var(--space-2);
-  padding: 7px 10px 7px 8px;
+  gap: 10px;
+  padding: 9px 12px 9px 9px;
   border: 1px solid var(--task-bubble-line);
   border-radius: var(--radius-task);
   background: var(--bg-subtle);                    /* 不支持 color-mix 时的兜底 */
@@ -291,13 +292,12 @@
   flex: none;
   display: grid;
   place-items: center;
-  width: 34px;
-  height: 34px;
-  /* 视觉圆心对齐任务标题的“首行文字中心”，不是整行块的中心：
-     行内 padding-top 3px + 14px/1.45 的行盒，首行中心比行顶低 10px 左右，
-     34px 热区再上提 4px 正好把 20px 圆环的中心压在那条线上。
-     改 --text-md 或标题 line-height 时，这个 4px 要跟着算一遍。 */
-  margin: -4px 0 -6px -6px;
+  width: 38px;
+  height: 38px;
+  /* 视觉圆心对齐任务标题的“首行文字中心”：
+     行 padding-top 9 + body padding-top 2 + 17px/1.4 的行盒，
+     首行中心约在行顶下 23px；38px 热区上提 5px 后中心正好压在这条线上。 */
+  margin: -5px 0 -6px -8px;
   padding: 0;
   border: 0;
   border-radius: 50%;
@@ -312,8 +312,8 @@
   position: absolute;
   inset: 0;
   margin: auto;
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
   border: 1.5px solid var(--line-strong);
   border-radius: 50%;
   background: var(--bg);
@@ -339,7 +339,7 @@
   content: "✓";
   position: relative;
   z-index: 1;
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1;
   color: var(--bg);
 }
@@ -354,8 +354,8 @@
   content: "";
   position: relative;
   z-index: 1;
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: var(--warn);
 }
@@ -363,7 +363,7 @@
 .task__body {
   flex: 1;
   min-width: 0;
-  padding-top: 3px;
+  padding-top: 2px;
 }
 
 /* 四级：任务名。颜色跟随本组帽子（--tone-ink）：
@@ -371,9 +371,9 @@
 .task__title {
   display: block;
   word-break: break-word;
-  font-size: var(--text-md);
+  font-size: var(--text-task);
   font-weight: var(--fw-medium);
-  line-height: 1.45;
+  line-height: 1.4;
   color: var(--fg);
   color: var(--tone-ink);
 }
@@ -424,23 +424,55 @@
   max-width: 28ch;
 }
 
-/* 任务行内按钮：默认淡出，悬停显示，减少视觉噪音 */
+/* 任务行内按钮：绝对定位在行的右侧，不再为它们预留宽度。
+   默认完全隐藏；鼠标进入（或键盘聚焦）时，右侧浮出一层半透明同色遮罩，
+   把任务名右半段盖住，三个按钮压在遮罩上，任务名在静止时可用满整行宽度。 */
 .task__tools {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 2;
   display: flex;
-  flex: none;
+  align-items: flex-start;
   gap: 2px;
+  padding: 8px 7px 0 26px;
+  border-radius: 0 var(--radius-task) var(--radius-task) 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0,
+    var(--task-bubble-hover) 26px
+  );
   opacity: 0;
-  transition: opacity 0.12s ease;
+  pointer-events: none;
+  transform: translateX(6px);
+  transition: opacity 0.12s ease, transform 0.14s var(--ease-sort, ease);
 }
 
 .task:hover .task__tools,
 .task:focus-within .task__tools {
   opacity: 1;
+  transform: none;
 }
 
+/* 遮罩本身不拦截指针：从行右侧仍可拖拽/点开任务；
+   只有三个按钮在浮出时才接收点击。 */
 .task__tools .btn {
-  padding: 2px var(--space-1);
-  font-size: var(--text-xs);
+  pointer-events: none;
+  min-height: 32px;
+  padding: 0 9px;
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: var(--fw-medium);
+}
+
+.task:hover .task__tools .btn,
+.task:focus-within .task__tools .btn {
+  pointer-events: auto;
+}
+
+.task__tools .btn--quiet:hover {
+  background: var(--bg);
 }
 
 /* ---------- 空态 ---------- */
