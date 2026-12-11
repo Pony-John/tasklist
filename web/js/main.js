@@ -38,7 +38,7 @@ const DONE_OPEN_KEY = 'tasklist.doneOpen';
 const DONE_MOVE_DELAY = 400;   // 打勾之后停留 0.4 秒，再挪进折叠区
 
 // 一行版本声明：怀疑"改了没生效"时，看控制台这一行就知道浏览器到底加载了哪版
-console.info('[清单] 前端 0.8.2');
+console.info('[清单] 前端 1.0.0');
 
 const ui = {
   theme: loadTheme(),
@@ -322,35 +322,48 @@ async function deleteGroupFlow(id) {
 
   const live = tasksOf(store.getState(), group.group_id);
   const trash = deletedTasksOf(store.getState(), group.group_id);
+  const todo = live.filter((task) => task.status !== 'done').length;
+  const done = live.length - todo;
 
-  // 组内还有未删除任务：后端本来就会拒绝（409）。
-  // 这里先讲清楚"为什么删不掉、该怎么办"，而不是弹一个误导人的"确定要删吗"。
-  if (live.length > 0) {
-    const done = live.filter((task) => task.status === 'done').length;
-    const doneText = done > 0 ? `（其中 ${done} 个已完成）` : '';
-    await askConfirm({
-      title: `「${group.name}」里还有 ${live.length} 个任务`,
-      message: `为避免误删，非空分组不能直接删除${doneText}，服务器的删除请求会被拒绝。请先把任务拖到别的分组，或在任务行点「删除」移进回收站。`,
-      confirmText: '知道了',
-      hideCancel: true,
-    });
-    return;
-  }
+  // 先把卡片的位置记下来：删完它就不在了，撤销按钮还要贴着它原来的位置出现
+  const card = document.querySelector(`.card[data-group-id="${CSS.escape(id)}"]`);
+  const rect = card?.getBoundingClientRect() ?? null;
 
-  // 组内只剩回收站条目：会随分组一起永久清除，必须说清楚
-  const hasTrash = trash.length > 0;
+  // 非空分组现在也能删，但要说清楚“东西去哪了、能不能回来”
+  const message = live.length > 0
+    ? `组内 ${live.length} 个任务（${todo} 待办、${done} 已完成）会全部标记为删除并移入收集箱，分组名随之消失。`
+      + (trash.length > 0 ? `它的 ${trash.length} 项回收站记录也会一起搬进收集箱。` : '')
+      + '点「撤销」或到顶栏回收站，都可以把它们弄回来。'
+    : (trash.length > 0
+      ? `组内已没有未删除任务，但回收站里还有 ${trash.length} 项，它们会一起搬进收集箱。`
+      : '这个分组是空的，删除后不可撤销。');
+
   const confirmed = await askConfirm({
     title: `删除分组「${group.name}」？`,
-    message: hasTrash
-      ? `组内已没有未删除任务，但回收站里还有 ${trash.length} 项。删除分组会把它们一并永久清除（已先抄进归档文件），无法撤销。`
-      : '这个分组是空的，删除后不可撤销。',
-    confirmText: hasTrash ? '连回收站一起删除' : '删除分组',
+    message,
+    confirmText: live.length > 0 || trash.length > 0 ? '删除并移入收集箱' : '删除分组',
     danger: true,
   });
   if (!confirmed) return;
 
-  await actions.deleteGroup(id);
-  toast(hasTrash ? `已删除分组，并清除 ${trash.length} 项回收站记录` : '已删除分组');
+  const result = await actions.deleteGroup(id);
+  const moved = Array.isArray(result?.tasks) ? result.tasks : [];
+
+  if (moved.length === 0) {
+    toast('已删除分组');
+    return;
+  }
+
+  toast(`已删除分组，${moved.length} 项移入收集箱`);
+  // 整组撤销：把它们全部从回收站捞回来，位置都在收集箱（原来的分组已经不存在）
+  showUndo({
+    rect,
+    duration: 2400,           // 一次动了很多条，给的时间比单条删除长一点
+    onUndo: () => guard(async () => {
+      await actions.restoreTasks(moved.map((item) => item.task_id));
+      toast(`已撤销，${moved.length} 项回到收集箱`);
+    }),
+  });
 }
 
 // ---------------------------------------------------------------- 任务流程
@@ -636,6 +649,8 @@ function cycleTheme() {
   ui.theme = next;
   document.documentElement.dataset.theme = next;
   localStorage.setItem(THEME_KEY, next);
+  // 自定义帽子色是 JS 按主题底色算出来的，换主题必须重画一次
+  draw();
   toast(`主题：${next}`);
 }
 

@@ -7,6 +7,7 @@
  */
 
 import { el, clear } from './dom.js';
+import { accentVars } from './accent.js';
 import { activeTasksOf, doneTasksOf, sortedGroups } from '../core/selectors.js';
 import { formatDue } from './format.js';
 
@@ -108,11 +109,7 @@ function cardEl(state, group, ui) {
       : el('ul', { class: 'task-list' }, active.map((task) => taskRow(task))),
   ]);
 
-  // 空备注也渲染一行占位，让所有卡片的"帽子 + 备注"总高度一致
-  const note = group.note
-    ? el('p', { class: 'card__note', text: group.note, title: group.note })
-    : el('p', { class: 'card__note card__note--empty', text: '备注信息' });
-
+  // 分组备注不在界面上显示（数据里的 note 字段保留，只是这一版不画）
   return el(
     'article',
     {
@@ -120,14 +117,14 @@ function cardEl(state, group, ui) {
       'data-group-id': group.group_id,
       'data-tone': tone,
       'data-accent': accent ? '1' : null,
-      style: accent ? `--tone-accent: ${accent}` : null,
+      // 这三个派生色由 JS 现场算好写成行内变量：老浏览器没有 color-mix() 也能显示
+      style: accent ? accentVars(accent) : null,
       draggable: 'true',
       'data-drag-kind': 'group',
       title: '拖动卡片可调整分组顺序',
     },
     [
       head,
-      note,
       list,
       doneEl(group, done, doneOpen),
       el('footer', { class: 'card__foot' }, [

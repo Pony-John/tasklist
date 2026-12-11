@@ -57,7 +57,7 @@ const { ok, data, error } = await res.json();
 | GET | `/api/groups` | 分组列表（按 sort_index） |
 | POST | `/api/groups` | `{name, note?, style?}` |
 | PATCH | `/api/groups/:id` | `{name?, note?, style?}`（style 部分合并） |
-| DELETE | `/api/groups/:id` | 非空 409；收集箱 409 |
+| DELETE | `/api/groups/:id` | 组内条目全部软删除并搬进收集箱（返回 `moved`/`tasks`）；收集箱 409 |
 | PUT | `/api/groups/order` | `{ids: [...]}` 必须含全部分组 |
 | GET | `/api/tasks?group_id=&include_deleted=1` | 任务列表 |
 | POST | `/api/tasks` | `{title, group_id?, due_at?, note?, style?}` |
@@ -75,7 +75,7 @@ const { ok, data, error } = await res.json();
 | GET | `/api/archive/records?limit=&reason=` | 读归档明细（默认最近 20 条，可按原因过滤） |
 | POST | `/api/sync/archive` | 立即把归档文件催传一份到云端（不用等启动时的日检查） |
 
-错误码：`BAD_TITLE` `BAD_NAME` `BAD_STATUS` `MISSING_REASON` `BAD_DATE` `BAD_ORDER` `BAD_INDEX` `UNKNOWN_FIELD` `GROUP_NOT_FOUND` `TASK_NOT_FOUND` `BAD_STYLE` `GROUP_NOT_EMPTY`(409) `INBOX_PROTECTED`(409) `TASK_DELETED`(409) `BAD_JSON` `SCHEMA_TOO_NEW` `SYNC_DISABLED`(503) `CONFIRM_REQUIRED`(400) `BAD_KEY`(400) `REMOTE_NOT_FOUND`(404) `REMOTE_BAD_JSON`(502) `ARCHIVE_FAILED`(503)
+错误码：`BAD_TITLE` `BAD_NAME` `BAD_STATUS` `MISSING_REASON` `BAD_DATE` `BAD_ORDER` `BAD_INDEX` `UNKNOWN_FIELD` `GROUP_NOT_FOUND` `TASK_NOT_FOUND` `BAD_STYLE` `INBOX_PROTECTED`(409) `TASK_DELETED`(409) `BAD_JSON` `SCHEMA_TOO_NEW` `SYNC_DISABLED`(503) `CONFIRM_REQUIRED`(400) `BAD_KEY`(400) `REMOTE_NOT_FOUND`(404) `REMOTE_BAD_JSON`(502) `ARCHIVE_FAILED`(503)
 
 ## 数据层方法（store.mjs）
 
@@ -186,7 +186,7 @@ const { ok, data, error } = await res.json();
 
 几条硬规矩：
 
-1. **先写归档，再删内存**。归档写失败就整轮放弃裁剪（宁可主文件大一点，也不让数据凭空消失）。删组时若组内还有回收站条目，先归档再永久移除，失败则整个删组请求返回 `ARCHIVE_FAILED`(503)。
+1. **先写归档，再删内存**。归档写失败就整轮放弃裁剪（宁可主文件大一点，也不让数据凭空消失）。删组不走归档也不动档案：组内条目一律打上软删除标记、`group_id` 改到收集箱，行数一条不少（详见下面「已知取舍」里的「删组不连坐、只搬家」）。
 2. **原子写**。临时文件 + `rename`，中途断电不会留下半个 JSON。
 3. **坏文件不静默丢**。加载时若 JSON 损坏，把它改名成 `archive.corrupt-<时间戳>.json` 留档，然后从空归档重新开始，并打一条 WARN。
 4. **不参与启动校验**。归档是冷数据，读它不阻塞启动；`GET /api/archive` 只看统计。
@@ -202,7 +202,7 @@ const { ok, data, error } = await res.json();
 写代码总会撞上文档的缝隙，这几条是明确取舍，前端照此预期即可：
 
 1. **软删除与序号**。删除、撤销都不动 `sort_index`，所以撤销能回原位，期间序号会出现被占用的“空号”。一旦发生拖拽/跨组移动，整组重排：活任务 `1..k`，已软删的顺延 `k+1..`。因此校验只保证「组内唯一」，重排后才保证「严格连续」。
-2. **删组连坐**。组内只剩软删任务时允许删组，这些任务随组一起从数组移除，避免 `group_id` 指向不存在的组。分组对象本身是硬删（文档也把软删限定在任务上）。
+2. **删组不连坐、只搬家**。任何分组都能删：组内未删除的条目先打 `deleted_at`（不改 `status`，完成仍是完成），已删除的保持原样，全部把 `group_id` 改成 `0`（收集箱）后接进收集箱末尾并重排。于是删组等价于「把整组倒进回收站」，逐条撤销或整组撤销都能回来，`group_id` 也不会悬空。分组对象本身仍是硬删（软删只作用于任务）。
 3. **ID 不复用**。生成时做同毫秒碰撞检测；跨重启理论上需「同一毫秒 + 同一 4 位后缀」才可能撞（约 1/167 万），未额外记录已作废 ID 表，以保持文件结构不变。
 4. **加载即修复**。手工改坏 JSON 不会让程序崩：结构问题自动修（缺字段、空串、序号重复、缺收集箱），语义问题降级到安全值（状态非法→normal、挂起无因→normal、悬浮任务→收集箱），全部写进 `warnings()`。任务不会静默丢失；唯一例外是缺 `task_id` 的条目（无法引用，只能跳过并警告）。
 5. **时间只认本地 ISO**。`due_at` 仅接受 `YYYY-MM-DD` 与 `YYYY-MM-DDTHH:mm`，日期会做真实性校验（2 月 30 日直接拒）。其余时间字段由程序生成到秒。

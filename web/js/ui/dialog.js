@@ -3,13 +3,21 @@
  *
  * 上层只描述「要收哪些字段」，不关心 DOM 长什么样。
  * 以后想换成侧滑抽屉、内联编辑、甚至第三方组件库，都只需要重写这个文件。
+ *
+ * 0.10 起不再用浏览器原生 <dialog>：麒麟 V10 上可能是 Firefox 78 ESR，
+ * 它没有 showModal()。这里改成"遮罩层 + 面板"的普通 div，行为自己管：
+ * Esc 关闭、点遮罩关闭、打开期间锁住页面滚动。所有浏览器表现一致。
  */
 
-import { el } from './dom.js';
+import { el, clear } from './dom.js';
 import { buildSwatchField } from './swatches.js';
 
 function host() {
   return document.getElementById('dialog');
+}
+
+function panel() {
+  return host().querySelector('.dialog__panel');
 }
 
 function buildField(field) {
@@ -43,27 +51,55 @@ function buildField(field) {
 }
 
 /**
+ * 打开面板，并把"怎么关"的所有监听挂好。
+ * 返回 finish 所需的清理函数。
+ */
+function mount(form, onClose) {
+  const layer = host();
+  const body = panel();
+
+  clear(body);
+  body.append(form);
+  layer.hidden = false;
+  document.body.classList.add('is-modal');
+
+  const onKey = (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      onClose();
+    }
+  };
+  const onBackdrop = (event) => {
+    if (event.target === layer) onClose();
+  };
+
+  document.addEventListener('keydown', onKey);
+  layer.addEventListener('click', onBackdrop);
+
+  return () => {
+    document.removeEventListener('keydown', onKey);
+    layer.removeEventListener('click', onBackdrop);
+    layer.hidden = true;
+    document.body.classList.remove('is-modal');
+    clear(body);
+  };
+}
+
+/**
  * @param {{title:string, description?:string, fields:Array<object>, submitText?:string}} options
  * @returns {Promise<Record<string,string>|null>} 取消或 ESC 返回 null
  */
 export function askForm({ title, description = '', fields = [], submitText = '保存' }) {
-  const dialog = host();
-
   return new Promise((resolve) => {
     let settled = false;
-    let onCancel = null;
+    let unmount = null;
 
     const finish = (value) => {
       if (settled) return;
       settled = true;
-      if (onCancel) dialog.removeEventListener('cancel', onCancel);
-      if (dialog.open) dialog.close();
+      if (unmount) unmount();
       resolve(value);
     };
-
-    onCancel = () => finish(null);
-
-    dialog.replaceChildren();
 
     const cancel = el('button', { type: 'button', class: 'btn btn--quiet', text: '取消' });
     const submit = el('button', { type: 'submit', class: 'btn btn--primary', text: submitText });
@@ -87,13 +123,10 @@ export function askForm({ title, description = '', fields = [], submitText = '�
       finish(values);
     });
 
-    dialog.addEventListener('cancel', onCancel);
-    dialog.append(form);
-    if (dialog.open) dialog.close();
-    dialog.showModal();
+    unmount = mount(form, () => finish(null));
 
     const first = form.querySelector('input:not([type="hidden"]), textarea, select');
-    first?.focus();
+    if (first) first.focus();
   });
 }
 
@@ -104,23 +137,16 @@ export function askForm({ title, description = '', fields = [], submitText = '�
  * @returns {Promise<boolean>} 确认 true，取消/Esc false
  */
 export function askConfirm({ title, message = '', confirmText = '确定', danger = false, cancelText = '取消', hideCancel = false }) {
-  const dialog = host();
-
   return new Promise((resolve) => {
     let settled = false;
-    let onCancel = null;
+    let unmount = null;
 
     const finish = (value) => {
       if (settled) return;
       settled = true;
-      if (onCancel) dialog.removeEventListener('cancel', onCancel);
-      if (dialog.open) dialog.close();
+      if (unmount) unmount();
       resolve(value);
     };
-
-    onCancel = () => finish(false);
-
-    dialog.replaceChildren();
 
     const cancel = el('button', { type: 'button', class: 'btn btn--quiet', text: cancelText });
     const confirm = el('button', { type: 'submit', class: danger ? 'btn btn--danger' : 'btn btn--primary', text: confirmText });
@@ -136,10 +162,7 @@ export function askConfirm({ title, message = '', confirmText = '确定', danger
       finish(true);
     });
 
-    dialog.addEventListener('cancel', onCancel);
-    dialog.append(form);
-    if (dialog.open) dialog.close();
-    dialog.showModal();
+    unmount = mount(form, () => finish(false));
     confirm.focus();
   });
 }

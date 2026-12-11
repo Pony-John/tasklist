@@ -1,0 +1,7 @@
+# 统一换行：仓库里存 LF；Windows 检出时只有脚本必须保持 LF
+* text=auto
+
+*.sh      text eol=lf
+*.service text eol=lf
+*.desktop text eol=lf
+packaging/linux/bin/tasklist text eol=lf

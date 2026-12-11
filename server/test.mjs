@@ -252,23 +252,42 @@ test('已软删除的任务不可移动', () => {
 
 // ---------------------------------------------------------------- 分组保护
 
-test('删除分组：非空拒绝，空组允许，收集箱禁删禁改名', () => {
+test('删除分组：非空也允许，组内条目全部软删除并搬进收集箱，撤销可整体回到收集箱', () => {
   const ws = workspace();
   try {
     const group = ws.store.createGroup({ name: '临时组' });
-    const task = ws.store.createTask({ title: '任务', group_id: group.group_id });
-    assert.throws(() => ws.store.deleteGroup(group.group_id), (error) => error.code === 'GROUP_NOT_EMPTY' && error.status === 409);
+    const open = ws.store.createTask({ title: '待办', group_id: group.group_id });
+    const done = ws.store.createTask({ title: '做完的', group_id: group.group_id });
+    ws.store.setStatus(done.task_id, 'done');
+    const gone = ws.store.createTask({ title: '先前删掉的', group_id: group.group_id });
+    ws.store.deleteTask(gone.task_id);
 
-    ws.store.deleteTask(task.task_id);
-    ws.store.deleteGroup(group.group_id);
-    assert.equal(ws.store.listGroups().length, 1);
-    assert.equal(ws.store.listTasks({ include_deleted: true }).length, 0, '组内软删任务随组清理');
+    const result = ws.store.deleteGroup(group.group_id);
+    assert.equal(result.moved, 3, '三个条目（含已删除的）都要跟着搬');
+
+    // 分组消失，但数据行一条不少，全部落在收集箱且处于软删除
+    assert.equal(ws.store.listGroups().some((item) => item.group_id === group.group_id), false);
+    const all = ws.store.listTasks({ include_deleted: true });
+    assert.equal(all.length, 3);
+    for (const task of all) {
+      assert.equal(task.group_id, INBOX_ID);
+      assert.ok(task.deleted_at, `${task.title} 应当被标记为软删除`);
+    }
+    assert.equal(ws.store.getTask(done.task_id).status, 'done', '标记删除不改写原状态');
+
+    assert.deepEqual(ws.store.validate(), []);
+
+    // 整组撤销：全部撤回，位置都在收集箱（原来的分组已经不存在）
+    for (const item of result.tasks) ws.store.restoreTask(item.task_id);
+    const alive = ws.store.listTasks();
+    assert.equal(alive.length, 3);
+    assert.ok(alive.every((task) => task.group_id === INBOX_ID), '撤回到收集箱');
+    assert.equal(ws.store.getTask(done.task_id).status, 'done');
 
     assert.throws(() => ws.store.deleteGroup(INBOX_ID), (error) => error.code === 'INBOX_PROTECTED');
     assert.throws(() => ws.store.updateGroup(INBOX_ID, { name: '改个名' }), (error) => error.code === 'INBOX_PROTECTED');
     const renamed = ws.store.updateGroup(INBOX_ID, { note: '备注可以改' });
     assert.equal(renamed.note, '备注可以改');
-    assert.deepEqual(ws.store.validate(), []);
   } finally { ws.dispose(); }
 });
 
@@ -507,15 +526,21 @@ test('HTTP 接口：健康检查、创建、软删、409 保护', async () => {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name: '临时' }),
     })).json();
-    await fetch(`${base}/tasks`, {
+    const placeholder = await (await fetch(`${base}/tasks`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ title: '占位', group_id: group.data.group_id }),
-    });
-    const blocked = await fetch(`${base}/groups/${group.data.group_id}`, { method: 'DELETE' });
-    assert.equal(blocked.status, 409);
-    const body = await blocked.json();
-    assert.equal(body.error.code, 'GROUP_NOT_EMPTY');
+    })).json();
+    // 非空分组也允许删除：接口返回被搬走的条目，全部落进收集箱且软删除
+    const removed = await fetch(`${base}/groups/${group.data.group_id}`, { method: 'DELETE' });
+    assert.equal(removed.status, 200);
+    const removedBody = await removed.json();
+    assert.equal(removedBody.data.moved, 1);
+    assert.equal(removedBody.data.tasks[0].task_id, placeholder.data.task_id);
+    const afterDelete = await (await fetch(`${base}/state`)).json();
+    const movedTask = afterDelete.data.tasks.find((item) => item.task_id === placeholder.data.task_id);
+    assert.equal(movedTask.group_id, INBOX_ID);
+    assert.ok(movedTask.deleted_at);
 
     const inboxRename = await fetch(`${base}/groups/0`, {
       method: 'PATCH',
@@ -668,7 +693,7 @@ test('已完成排在未完成任务之后：拖拽 index 只数未完成的行'
   } finally { ws.dispose(); }
 });
 
-test('归档：删除分组时，组内回收站条目先抄进 archive.json 再永久清除', () => {
+test('归档：删除分组不写归档、不物理删除，条目全部搬进收集箱', () => {
   const ws = workspace();
   try {
     const group = ws.store.createGroup({ name: '临时' });
@@ -677,11 +702,15 @@ test('归档：删除分组时，组内回收站条目先抄进 archive.json 再
     ws.store.deleteTask(one.task_id);
     ws.store.deleteTask(two.task_id);
 
-    ws.store.deleteGroup(group.group_id);
+    const result = ws.store.deleteGroup(group.group_id);
+    assert.equal(result.moved, 2);
     assert.equal(ws.store.listGroups().some((item) => item.group_id === group.group_id), false);
-    const records = ws.archive.records(10, 'deleted');
-    assert.deepEqual(records.map((item) => item.task.title), ['废物二', '废物一']);
-    assert.equal(records[0].group_name, '临时', '分组名要留快照');
+
+    // v0.9：不再“抄进归档再清除”，两条都还在收集箱里，没被物理删除
+    assert.equal(ws.archive.records(10, 'deleted').length, 0, '不该产生归档记录');
+    const kept = ws.store.listTasks({ include_deleted: true });
+    assert.equal(kept.length, 2);
+    assert.ok(kept.every((task) => task.group_id === INBOX_ID));
   } finally { ws.dispose(); }
 });
 

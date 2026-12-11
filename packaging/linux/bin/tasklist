@@ -1,0 +1,210 @@
+#!/bin/sh
+# 清单 1.0 · 唯一入口
+#   tasklist          启动（若没在跑）并打开浏览器
+#   tasklist start    只启动，不开浏览器（开机自启用这个）
+#   tasklist stop     停止
+#   tasklist status   看运行状态
+#   tasklist logs     看最近日志
+#   tasklist doctor   体检：Node / glibc / 浏览器 / 端口 / 数据 / 备份
+#
+# 这个脚本不读项目源码、不接受额外参数；所有路径都相对它自己，
+# 安装目录整个搬走也能用（数据在 ~/.tasklist，不在安装目录里）。
+
+set -u
+
+SELF=$(readlink -f "$0" 2>/dev/null || echo "$0")
+BIN_DIR=$(cd "$(dirname "$SELF")" && pwd)
+BASE=$(cd "$BIN_DIR/.." && pwd)
+
+NODE="$BASE/runtime/node/bin/node"
+APP="$BASE/app/server/index.mjs"
+HOME_DIR="${HOME:-/home/$(id -un)}"
+STORE_DIR="$HOME_DIR/.tasklist"
+CONF="$STORE_DIR/config.local.json"
+DATA_DIR="$STORE_DIR/data"
+LOG_DIR="$STORE_DIR/logs"
+PID_FILE="$STORE_DIR/tasklist.pid"
+LAUNCH_LOG="$LOG_DIR/launcher.log"
+
+if [ ! -x "$NODE" ]; then
+  echo "缺少运行时：$NODE" >&2
+  echo "请先在本目录执行：sh install.sh" >&2
+  exit 1
+fi
+
+if [ ! -f "$APP" ]; then
+  echo "缺少程序：$APP" >&2
+  exit 1
+fi
+
+port() {
+  "$NODE" -e '
+    const fs = require("fs");
+    try {
+      const c = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      process.stdout.write(String((c.server && c.server.port) || 8787));
+    } catch (e) { process.stdout.write("8787"); }
+  ' "$CONF" 2>/dev/null || echo 8787
+}
+
+PORT=$(port)
+URL="http://127.0.0.1:$PORT/"
+
+health() {
+  "$NODE" -e '
+    const http = require("http");
+    const req = http.get({ host: "127.0.0.1", port: Number(process.argv[1]), path: "/api/health", timeout: 1500 }, (res) => {
+      res.resume();
+      process.exit(res.statusCode === 200 ? 0 : 1);
+    });
+    req.on("timeout", () => { req.destroy(); process.exit(1); });
+    req.on("error", () => process.exit(1));
+  ' "$PORT" >/dev/null 2>&1
+}
+
+wait_up() {
+  i=0
+  while [ "$i" -lt 60 ]; do
+    if health; then return 0; fi
+    sleep 0.25
+    i=$((i + 1))
+  done
+  return 1
+}
+
+start_quiet() {
+  if health; then return 0; fi
+
+  mkdir -p "$DATA_DIR" "$LOG_DIR" 2>/dev/null || true
+  # 上一次被强杀留下的锁：服务自己会按心跳判断过期，这里不碰它
+  nohup "$NODE" "$APP" --config "$CONF" >>"$LAUNCH_LOG" 2>&1 &
+  echo $! > "$PID_FILE"
+  wait_up
+}
+
+open_browser() {
+  if command -v xdg-open >/dev/null 2>&1; then
+    xdg-open "$URL" >/dev/null 2>&1 &
+    return 0
+  fi
+  for b in firefox chromium chromium-browser google-chrome 麒麟浏览器 kylin-browser; do
+    if command -v "$b" >/dev/null 2>&1; then
+      "$b" "$URL" >/dev/null 2>&1 &
+      return 0
+    fi
+  done
+  echo "没找到浏览器。请手动打开：$URL"
+}
+
+cmd_start() {
+  if start_quiet; then
+    echo "已启动：$URL"
+    return 0
+  fi
+  echo "启动失败。最近日志：" >&2
+  tail -n 20 "$LAUNCH_LOG" 2>/dev/null >&2
+  return 1
+}
+
+cmd_open() {
+  if ! start_quiet; then
+    echo "启动失败，先看看：tasklist logs" >&2
+    return 1
+  fi
+  echo "打开 $URL"
+  open_browser
+}
+
+cmd_stop() {
+  PID=""
+  if [ -f "$PID_FILE" ]; then PID=$(cat "$PID_FILE" 2>/dev/null); fi
+  if [ -z "$PID" ] && [ -f "$STORE_DIR/server.lock" ]; then
+    PID=$("$NODE" -e 'try{const l=require(process.argv[1]);process.stdout.write(String(l.pid||""))}catch(e){}' "$STORE_DIR/server.lock" 2>/dev/null)
+  fi
+  if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+    kill "$PID" 2>/dev/null
+    i=0
+    while [ "$i" -lt 40 ] && kill -0 "$PID" 2>/dev/null; do sleep 0.25; i=$((i + 1)); done
+    echo "已停止（pid $PID）"
+  else
+    echo "没有在运行"
+  fi
+  rm -f "$PID_FILE" 2>/dev/null || true
+}
+
+cmd_status() {
+  if health; then
+    echo "运行中：$URL"
+    "$NODE" -e '
+      const http=require("http");
+      http.get({host:"127.0.0.1",port:Number(process.argv[1]),path:"/api/health"},(res)=>{
+        let b="";res.on("data",d=>b+=d);res.on("end",()=>{
+          try {
+            const j=JSON.parse(b);const d=j.data||j;
+            console.log("  分组 "+d.groups+" / 任务 "+d.tasks+" / 未删除 "+d.alive+" / schema "+d.schema_version);
+          } catch (e) {
+            /* 状态行只是给人看的，解析失败就不打印 */
+          }
+        });
+      }).on("error",()=>{});
+    ' "$PORT" 2>/dev/null
+  else
+    echo "未运行"
+  fi
+}
+
+cmd_logs() {
+  if [ -f "$LAUNCH_LOG" ]; then tail -n 40 "$LAUNCH_LOG"; fi
+  latest=$(ls -1t "$LOG_DIR"/server-*.log 2>/dev/null | head -n 1)
+  if [ -n "$latest" ]; then echo "--- $latest ---"; tail -n 40 "$latest"; fi
+}
+
+cmd_doctor() {
+  echo "== 系统 =="
+  uname -m
+  if command -v ldd >/dev/null 2>&1; then ldd --version 2>/dev/null | head -n 1; fi
+  echo
+  echo "== 运行时 =="
+  "$NODE" -v
+  "$NODE" -p 'process.arch + " / glibc " + (process.report && process.report.getReport().header.glibcVersionRuntime || "?")' 2>/dev/null || true
+  echo
+  echo "== 浏览器 =="
+  for b in firefox chromium chromium-browser google-chrome; do
+    if command -v "$b" >/dev/null 2>&1; then printf '%s: ' "$b"; "$b" --version 2>/dev/null | head -n 1; fi
+  done
+  echo
+  echo "== 端口 $PORT =="
+  "$NODE" -e '
+    const net=require("net");const s=net.connect({host:"127.0.0.1",port:Number(process.argv[1])});
+    s.setTimeout(1200);
+    s.on("connect",()=>{console.log("已被占用（可能正是本程序）");s.destroy();});
+    s.on("timeout",()=>{console.log("空闲");s.destroy();});
+    s.on("error",()=>console.log("空闲"));
+  ' "$PORT"
+  echo
+  echo "== 数据 =="
+  ls -l "$DATA_DIR/tasks.json" 2>/dev/null || echo "还没有数据文件（首次启动会自动创建）"
+  echo
+  echo "== 云端备份 =="
+  "$NODE" -e '
+    const fs=require("fs");
+    try{
+      const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));
+      const s=c.sync||{};
+      console.log("enabled="+Boolean(s.enabled)+"  remote="+(s.remoteRoot||"task-backup")+"  账号="+(s.username?String(s.username).replace(/(.).*(@.*)/,"$1***$2"):"（未填）"));
+    }catch(e){console.log("没有 config.local.json（只本地运行）");}
+  ' "$CONF"
+}
+
+case "${1:-open}" in
+  open|"") cmd_open ;;
+  start) cmd_start ;;
+  stop) cmd_stop ;;
+  status) cmd_status ;;
+  logs) cmd_logs ;;
+  doctor) cmd_doctor ;;
+  *)
+    echo "用法：tasklist [start|stop|status|logs|doctor|open]" >&2
+    exit 2
+    ;;
+esac

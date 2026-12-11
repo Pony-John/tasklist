@@ -31,9 +31,11 @@ export async function updateGroup(id, patch) {
   return refresh();
 }
 
+/** 删除分组：返回后端结果（moved 条数 + 每条 {task_id,status}），供"整组撤销"用 */
 export async function deleteGroup(id) {
-  await api.deleteGroup(id);
-  return refresh();
+  const result = await api.deleteGroup(id);
+  await refresh();
+  return result;
 }
 
 export async function reorderGroups(ids) {
@@ -60,6 +62,15 @@ export async function removeTask(id) {
 
 export async function restoreTask(id) {
   await api.restoreTask(id);
+  return refresh();
+}
+
+/**
+ * 批量恢复（整组撤销用）：逐个 POST restore，最后只刷新一次。
+ * 串行而不并发，是为了让后端日志里的顺序和用户看到的一致，也避免几十个请求同时打服务。
+ */
+export async function restoreTasks(ids) {
+  for (const id of ids) await api.restoreTask(id);
   return refresh();
 }
 

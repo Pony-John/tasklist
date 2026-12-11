@@ -24,5 +24,6 @@ export function el(tag, attrs = {}, children = []) {
 }
 
 export function clear(node) {
-  node.replaceChildren();
+  // 不用 replaceChildren：Firefox 78 / Chromium 86 之前的浏览器没有它
+  while (node.firstChild) node.removeChild(node.firstChild);
 }

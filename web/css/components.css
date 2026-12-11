@@ -39,7 +39,11 @@
 
   /* 任务条目（气泡）的底色：把这张卡的帽子色兑进卡片底色。
      同一组内所有条目同色系 → 看起来仍是一家人；圆角 + 间隙 → 每条又是独立一条。
-     用 color-mix 而不是写死色值，换主题/换帽子色都不用跟着改。 */
+     第一行是"没有 color-mix 时"的兜底；第二行在有 color-mix 的浏览器里覆盖它。
+     注意：view.js 还会把算好的同色值写进行内变量，所以老浏览器也拿得到真色。 */
+  --task-bubble: var(--bg-subtle);
+  --task-bubble-hover: var(--bg-hover);
+  --task-bubble-line: var(--line);
   --task-bubble: color-mix(in srgb, var(--tone-bg) 24%, var(--bg));
   --task-bubble-hover: color-mix(in srgb, var(--tone-bg) 40%, var(--bg));
   --task-bubble-line: color-mix(in srgb, var(--tone-line) 45%, var(--bg));
@@ -49,10 +53,14 @@
   border-color: var(--line-strong);
 }
 
-/* 自定义色卡：data-accent="1" 时，卡片自己内联一个 --tone-accent（#RRGGBB），
-   帽子底色/字色/描边全部由它兑出来，所以 100 多种色卡不用为每种色写一套变量。
-   没写 accent 的卡片完全不受影响，仍走 --tone-bg / --tone-ink / --tone-line。 */
+/* 自定义色卡：data-accent="1" 时，卡片自带行内 --tone-accent 与 --tone-bg/-ink/-line
+   （view.js 用 accent.js 算好，兼容没有 color-mix 的老浏览器）。
+   下面这套 color-mix 只是新浏览器上的等价实现：老浏览器整条声明会被丢掉，
+   于是保留上一行的兜底值，不会变成"没颜色"。 */
 .card[data-accent="1"] {
+  --tone-bg: var(--bg-subtle);
+  --tone-ink: var(--fg);
+  --tone-line: var(--line);
   --tone-bg: color-mix(in srgb, var(--tone-accent) var(--accent-tint-bg), var(--bg));
   --tone-ink: color-mix(in srgb, var(--tone-accent) var(--accent-tint-ink), var(--fg));
   --tone-line: color-mix(in srgb, var(--tone-accent) var(--accent-tint-line), var(--line));
@@ -179,26 +187,7 @@
   color: var(--danger);
 }
 
-/* 三级：分组备注。左侧一道细色线做"引文"标记，字号回到 12px */
-.card__note {
-  margin: var(--space-2) var(--space-4) 0;
-  padding: 0 var(--space-2) 0 var(--space-3);
-  border-left: 2px solid var(--tone-line);
-  font-size: var(--text-xs);
-  line-height: 1.6;
-  color: var(--fg-muted);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
-/* 空备注也占位，保证每张卡片头部的总高度一致 */
-.card__note--empty {
-  color: var(--fg-faint);
-  border-left-style: dashed;
-  opacity: 0.7;
-}
+/* 分组备注这一版不在卡片上显示（数据字段仍在，编辑弹窗还能写）。 */
 
 .card__list {
   flex: 1;
@@ -313,7 +302,11 @@
   place-items: center;
   width: 34px;
   height: 34px;
-  margin: -6px 0 -6px -6px;
+  /* 视觉圆心对齐任务标题的“首行文字中心”，不是整行块的中心：
+     行内 padding-top 3px + 14px/1.45 的行盒，首行中心比行顶低 10px 左右，
+     34px 热区再上提 4px 正好把 20px 圆环的中心压在那条线上。
+     改 --text-md 或标题 line-height 时，这个 4px 要跟着算一遍。 */
+  margin: -4px 0 -6px -6px;
   padding: 0;
   border: 0;
   border-radius: 50%;
@@ -859,20 +852,43 @@
   to { opacity: 1; transform: none; }
 }
 
-/* ---------- 弹窗 ---------- */
+/* ---------- 弹窗 ----------
+   自绘遮罩层，不用原生 <dialog>：老浏览器（Firefox 78 ESR）没有 showModal()，
+   而原生 dialog 在那种浏览器里只会变成页面底部的一行普通元素。 */
 
-.dialog {
+.dialog-layer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 70;                     /* 在回收站浮层(50)、图标选择(55)、撤销按钮(60)之上 */
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-4);
+  background: rgba(15, 23, 42, 0.35);
+  overflow-y: auto;
+}
+
+.dialog-layer[hidden] {
+  display: none;
+}
+
+/* 弹窗打开时锁住页面滚动，否则滚轮会把背景列表滚走 */
+body.is-modal {
+  overflow: hidden;
+}
+
+.dialog__panel {
   width: min(420px, calc(100vw - 32px));
-  padding: 0;
+  margin: auto;                    /* 面板高于视口时，从顶部开始滚 */
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-2);
   background: var(--bg);
   color: var(--fg);
   box-shadow: var(--shadow-2);
-}
-
-.dialog::backdrop {
-  background: rgba(15, 23, 42, 0.35);
+  overflow: hidden;
 }
 
 .dialog__form {
@@ -946,7 +962,10 @@
   width: 15px;
   height: 15px;
   border-radius: 50%;
-  background: conic-gradient(
+  /* 不支持 conic-gradient 的浏览器（Firefox < 83）保留一个中性色圆点，
+     不会变成看不见的"空按钮" */
+  background-color: #6d7380;
+  background-image: conic-gradient(
     from 20deg,
     #3558db, #b1791f, #1d7a68, #b03a58, #6b4fd6, #8a7a22, #22708f, #4b5563, #3558db
   );
@@ -1010,6 +1029,8 @@
   height: 22px;
   border-radius: 50%;
   background: var(--swatch);
+  /* 老浏览器兜底：固定淡描边；支持 color-mix 的浏览器用正文色兑 16% */
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.16);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fg) 16%, transparent);
 }
 
@@ -1018,6 +1039,7 @@
 }
 
 .swatch:hover .swatch__dot {
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.3);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fg) 30%, transparent);
 }
 

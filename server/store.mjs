@@ -842,34 +842,46 @@ export function createStore(options = {}) {
     return cloneGroup(group);
   }
 
+  /**
+   * 删除分组：组内条目一律“软删除 + 搬到收集箱”，分组本身移出。
+   *
+   * 为什么不再拒绝非空分组（v0.9）：拒绝只会逼用户先逐条删、再删空组，中间状态更乱。
+   * 现在的语义是：分组没了，但它装过的东西一件都不能凭空消失——
+   * 未删除的标 `deleted_at`，已删除的保持原样，全部把 `group_id` 改成收集箱，
+   * 于是它们立刻出现在回收站里，逐条撤销（或整组撤销）都能回到收集箱。
+   * 不做归档、不做物理删除：这里只搬位置和打标记，数据行数一条不少。
+   */
   function deleteGroup(id) {
     ensureLoaded();
     if (id === INBOX_ID) throw new StoreError('INBOX_PROTECTED', '收集箱不可删除', 409);
-    requireGroup(id);
-    const alive = data.tasks.filter((t) => t.group_id === id && !t.deleted_at);
-    if (alive.length > 0) {
-      throw new StoreError('GROUP_NOT_EMPTY', `组内还有 ${alive.length} 个未删除任务，请先移走或删除`, 409);
-    }
-    // 组内仅剩已软删除任务：随组一并清理，避免 group_id 悬空。
-    // 但“清理”等于永久删除，先把它们抄进归档，历史才不会真的消失。
-    const doomed = data.tasks.filter((t) => t.group_id === id);
-    if (archive && doomed.length > 0) {
-      try {
-        archive.append(doomed.map((task) => ({
-          reason: 'deleted',
-          source_at: task.deleted_at,
-          group_name: data.groups.find((g) => g.group_id === id)?.name ?? null,
-          task: cloneTask(task),
-        })));
-      } catch (error) {
-        throw new StoreError('ARCHIVE_FAILED', `归档写入失败，为保证不丢数据，本次未删除分组：${error.message}`, 503);
+    const group = requireGroup(id);
+    const members = data.tasks.filter((t) => t.group_id === id);
+    const now = localISO(clock());
+
+    const moved = members.map((task) => ({
+      task_id: task.task_id,
+      status: task.status,
+      was_deleted: Boolean(task.deleted_at),
+    }));
+
+    if (members.length > 0) {
+      let maxSort = data.tasks
+        .filter((t) => t.group_id === INBOX_ID)
+        .reduce((max, t) => Math.max(max, t.sort_index), 0);
+      for (const task of members) {
+        if (!task.deleted_at) task.deleted_at = now;
+        task.group_id = INBOX_ID;
+        task.sort_index = maxSort += 1;   // 先接在收集箱末尾，随后统一压实
       }
+      // 收集箱的不变式仍然成立：未完成在前、已完成在后、回收站条目再往后
+      renumberLiveLast(INBOX_ID);
+      rotateArchives();                   // 回收站超过 30 条时，最旧的照旧进归档
     }
-    data.tasks = data.tasks.filter((t) => t.group_id !== id);
+
     data.groups = data.groups.filter((g) => g.group_id !== id);
     normalizeGroupSort();
     touch('group:delete');
-    return { removed: id };
+    return { removed: id, group_name: group.name, moved: moved.length, tasks: moved };
   }
 
   function reorderGroups(ids) {
