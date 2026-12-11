@@ -16,6 +16,10 @@ import { createServer } from './api.mjs';
 import { acquireLock, LockError } from './lock.mjs';
 import { createSync } from './sync.mjs';
 import { createLogger } from './log.mjs';
+import { nodeFetch } from './fetch-node.mjs';
+
+// Node 16 没有全局 fetch；测试里用它打本地 API，补上同一个垫片
+if (!globalThis.fetch) globalThis.fetch = (url, init) => nodeFetch(url, init, { timeoutMs: 20000 });
 
 /** 造一个临时库：时钟每次调用 +1s，保证时间戳与 ID 可预测地递增 */
 function workspace(options = {}) {

@@ -13,6 +13,8 @@
  * 认证：HTTP Basic（用户名 = 坚果云注册邮箱，密码 = 应用密码）。
  */
 
+import { nodeFetch } from './fetch-node.mjs';
+
 export class WebDAVError extends Error {
   constructor(code, message, status = 0, remotePath = '') {
     super(message);
@@ -68,7 +70,9 @@ export function createWebDAVClient(options = {}) {
   const username = String(options.username ?? '');
   const password = String(options.password ?? '');
   const timeoutMs = Number.isInteger(options.timeoutMs) ? options.timeoutMs : 20000;
-  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  // Node 18+ 用原生 fetch；Node 16（发行包运行时）自动退到 http/https 垫片
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch
+    ?? ((url, init) => nodeFetch(url, init, { timeoutMs }));
 
   const authorization = `Basic ${Buffer.from(`${username}:${password}`, 'utf8').toString('base64')}`;
 

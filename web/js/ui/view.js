@@ -7,7 +7,6 @@
  */
 
 import { el, clear } from './dom.js';
-import { accentVars } from './accent.js';
 import { activeTasksOf, doneTasksOf, sortedGroups } from '../core/selectors.js';
 import { formatDue } from './format.js';
 
@@ -117,8 +116,8 @@ function cardEl(state, group, ui) {
       'data-group-id': group.group_id,
       'data-tone': tone,
       'data-accent': accent ? '1' : null,
-      // 这三个派生色由 JS 现场算好写成行内变量：老浏览器没有 color-mix() 也能显示
-      style: accent ? accentVars(accent) : null,
+      // 自定义帽子色只写一个 --tone-accent，派生色交给 CSS color-mix
+      style: accent ? `--tone-accent: ${accent}` : null,
       draggable: 'true',
       'data-drag-kind': 'group',
       title: '拖动卡片可调整分组顺序',

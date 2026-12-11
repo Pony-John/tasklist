@@ -6,10 +6,10 @@
   <title>极简任务清单</title>
   <!-- 顺序有讲究：tokens 必须最先加载，其余样式只引用它的变量 -->
   <!-- ?v= 是给缓存兜底的：即便某个浏览器忽略了 no-store，改版本号也能拿到新文件 -->
-  <link rel="stylesheet" href="./css/tokens.css?v=1.0.0">
-  <link rel="stylesheet" href="./css/base.css?v=1.0.0">
-  <link rel="stylesheet" href="./css/layout.css?v=1.0.0">
-  <link rel="stylesheet" href="./css/components.css?v=1.0.0">
+  <link rel="stylesheet" href="./css/tokens.css?v=1.0.1">
+  <link rel="stylesheet" href="./css/base.css?v=1.0.1">
+  <link rel="stylesheet" href="./css/layout.css?v=1.0.1">
+  <link rel="stylesheet" href="./css/components.css?v=1.0.1">
 </head>
 <body>
   <header class="topbar">
@@ -29,11 +29,9 @@
   <!-- 全部分组平铺在这里；卡片由 view.js 生成 -->
   <main class="board" id="board" data-drop-list="groups"></main>
 
-  <div class="dialog-layer" id="dialog" hidden>
-    <div class="dialog__panel" role="dialog" aria-modal="true"></div>
-  </div>
+  <dialog class="dialog" id="dialog"></dialog>
   <div class="toast-stack" id="toasts" aria-live="polite"></div>
 
-  <script type="module" src="./js/main.js?v=1.0.0"></script>
+  <script type="module" src="./js/main.js?v=1.0.1"></script>
 </body>
 </html>

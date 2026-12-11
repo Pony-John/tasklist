@@ -46,9 +46,9 @@ if [ "$ARCH" != "aarch64" ] && [ "$ARCH" != "arm64" ]; then
 fi
 
 if ! "$NODE" -v >/dev/null 2>&1; then
-  warn "运行时无法执行。多半是系统 glibc 太旧（本包需要 glibc ≥ 2.28）。"
-  warn "可以先用系统自带的 node（如果 ≥ 18）：把 runtime/node 换成系统 node 的软链接，"
-  warn "或者在这台机器上执行：ldd --version 看第一行。"
+  warn "运行时无法执行。本包内置 Node 16（要求 glibc ≥ 2.17）。"
+  warn "先看看当前系统版本：ldd --version | head -n 1"
+  warn "如果仍失败，把上面这条命令的输出发给我。"
   exit 1
 fi
 
@@ -123,6 +123,24 @@ fi
 
 mkdir -p "$HOME_DIR/.local/bin"
 ln -sf "$BASE/bin/tasklist" "$HOME_DIR/.local/bin/tasklist" 2>/dev/null || true
+
+# 让新开的终端直接认得 tasklist 命令（~/.local/bin 不一定在 PATH 里）
+# 只加一个带标记的小块，重复安装不会堆积；不覆盖用户已有配置。
+ensure_path_block() {
+  file="$1"
+  [ -f "$file" ] || : >"$file"
+  if grep -q 'tasklist: local bin in PATH' "$file" 2>/dev/null; then return 0; fi
+  cat >>"$file" <<'EOF'
+
+# tasklist: local bin in PATH
+case ":$PATH:" in
+  *":$HOME/.local/bin:"*) ;;
+  *) export PATH="$HOME/.local/bin:$PATH" ;;
+esac
+EOF
+}
+ensure_path_block "$HOME_DIR/.bashrc"
+ensure_path_block "$HOME_DIR/.profile"
 
 OPEN_CMD="$BASE/bin/tasklist open"
 

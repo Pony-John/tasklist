@@ -37,6 +37,16 @@ if [ ! -f "$APP" ]; then
   exit 1
 fi
 
+# 先确认运行时本身能执行：glibc 太旧时，后面所有命令都会失败，
+# 这里一次性把原因说清楚，而不是让 nohup 留下一个空日志。
+if ! "$NODE" -v >/dev/null 2>&1; then
+  echo "运行时无法执行：$NODE" >&2
+  echo "本包内置 Node 16，要求 glibc ≥ 2.17。当前系统：" >&2
+  (ldd --version 2>/dev/null | head -n 1) >&2 || echo "（找不到 ldd）" >&2
+  echo "若上面版本低于 2.17，这个包不适用于该系统。" >&2
+  exit 1
+fi
+
 port() {
   "$NODE" -e '
     const fs = require("fs");
@@ -108,7 +118,7 @@ cmd_start() {
 
 cmd_open() {
   if ! start_quiet; then
-    echo "启动失败，先看看：tasklist logs" >&2
+    echo "启动失败，先看看：$SELF logs" >&2
     return 1
   fi
   echo "打开 $URL"

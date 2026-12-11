@@ -235,17 +235,26 @@ try {
 - 一次只给最后操作的那一条显示撤销。连点两条会同时有两个撤销圈（自动错开位置），各自独立计时。
 - 没有快捷键、没有离线缓存、没有多窗口同步。文档里「当前明确不做」的清单，原样保留。
 
-## 1.0：老旧浏览器兼容（麒麟 V10 / ARM64）
+## 1.0.1：按真实浏览器回退兼容层，运行时降到 Node 16
 
-发布包要跑在一台银河麒麟 V10 桌面上（飞腾腾锐 D2000、8GB），系统自带的浏览器可能是 Firefox 78 ESR 或较旧的 Chromium。1.0 把三处"新浏览器专属"的实现换掉了，外观与交互不变：
+目标机器上的默认浏览器是**龙芯浏览器 3.4.2082.1**（Chromium 138 内核，3.4.2039.0 起就是 138）。
+它原生支持 `<dialog>` / `showModal()`、`color-mix()`、`conic-gradient()`、`replaceChildren()`、
+flex `gap`，所以 1.0 里为"老浏览器"做的四处替换全部撤掉，回到 0.9 的原生实现：
 
-| 原来依赖 | 问题 | 1.0 的做法 |
-|---|---|---|
-| 原生 `<dialog>` + `showModal()` | Firefox 78 没有；不支持时弹窗会变成页面底部一行普通元素 | `ui/dialog.js` 改成"遮罩层 + 面板"的普通 div，Esc / 点遮罩 / 锁滚动都由自己实现；`#dialog` 里是 `.dialog-layer > .dialog__panel` |
-| `color-mix()` 兑帽子色 | Chrome < 111 / Firefox < 113 不支持，自定义色会退化成没颜色 | 新增 `ui/accent.js`：按同一套 sRGB 比例先算出 `--tone-bg / -ink / -line / --task-bubble*`，以行内变量写到卡片上；CSS 里的 color-mix 只作为新浏览器的等价实现，且每处都留了静态兜底 |
-| `conic-gradient()` 的"自动"色盘点 | Firefox < 83 不支持，圆点会消失 | 先给 `background-color`，再叠 `background-image: conic-gradient(...)`，不支持时保留中性色圆点 |
-| `Element.replaceChildren()` | Firefox < 78 / Chromium < 86 没有 | `dom.js` 的 `clear()` 改成逐个 `removeChild`；弹窗也不再直接调用它 |
+| 1.0 的替换 | 1.0.1 恢复为 |
+|---|---|
+| 自绘 `.dialog-layer > .dialog__panel` | 原生 `<dialog class="dialog" id="dialog">` + `showModal()`（焦点陷阱、背景 inert、Esc 由浏览器管） |
+| `ui/accent.js` 用 JS 预算帽子色 | 只写 `--tone-accent`，派生色交回 CSS `color-mix()` |
+| `conic-gradient` 前垫 `background-color` | 直接 `background: conic-gradient(...)` |
+| `clear()` 逐个 `removeChild` | `replaceChildren()` |
 
-另外 `cycleTheme()` 之后会补一次 `draw()`：帽子色是按当前主题的 `--bg/--fg/--line` 算出来的，换主题必须重画一次，否则颜色会停在上一套底色上。
+结果：视觉与交互和 0.9 预览逐像素一致，少了一个 JS 模块和一次主题切换重绘；
+弹窗重新获得原生焦点管理（Tab 不会跑到背景上）。
 
-**还没解决、但已经知会的边界**：flex 布局的 `gap` 在 Chromium 84 之前不生效。如果那台机器默认浏览器是 Chromium 80 一类的旧内核，卡片之间的空隙会挤在一起（功能仍可用）。安装脚本的 `tasklist doctor` 会打印浏览器版本；必要时用 `firefox http://127.0.0.1:8787/` 打开。
+同一版把发行包的运行时从 Node 20 换成 **Node 16.20.2**：Node 18/20 的官方 arm64 二进制
+要求 glibc ≥ 2.28，而这台麒麟机器只有 2.23 左右；Node 16 只要求 **glibc ≥ 2.17**（已用
+`readelf -V` 核实，最高只引用 `GLIBC_2.17`，C++ 符号最高 `GLIBCXX_3.4.18`）。
+Node 16 没有全局 `fetch`，因此新增 `server/fetch-node.mjs`（`node:http/https` 实现的最小垫片，
+支持 status/headers/text/json、超时与 AbortSignal），`webdav.mjs` 在没有 `fetch` 时自动使用它。
+业务代码不感知运行时差异；42 个后端测试在 Node 16 与 Node 22 上均全绿。
+
