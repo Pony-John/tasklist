@@ -7,6 +7,7 @@
   "scripts": {
     "start": "node server/index.mjs",
     "test": "node --test server/test.mjs",
-    "build:linux": "pwsh -NoProfile -File tools/build-release.ps1 -Version 1.0.3"
+    "build:linux": "pwsh -NoProfile -File tools/build-release.ps1 -Version 1.0.3",
+    "build:deb": "node tools/build-deb.mjs"
   }
 }

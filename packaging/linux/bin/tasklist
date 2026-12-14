@@ -86,10 +86,53 @@ start_quiet() {
   if health; then return 0; fi
 
   mkdir -p "$DATA_DIR" "$LOG_DIR" 2>/dev/null || true
+  # 第一次运行（比如用 .deb 装完直接点图标）时没有配置文件：
+  # 这里补一份"只本地、不带凭据"的默认配置，否则数据会落进程序目录（普通用户写不进去）。
+  ensure_config
   # 上一次被强杀留下的锁：服务自己会按心跳判断过期，这里不碰它
   nohup "$NODE" "$APP" --config "$CONF" >>"$LAUNCH_LOG" 2>&1 &
   echo $! > "$PID_FILE"
   wait_up
+}
+
+ensure_config() {
+  [ -f "$CONF" ] && return 0
+  mkdir -p "$STORE_DIR" "$DATA_DIR" "$LOG_DIR" 2>/dev/null || true
+  chmod 700 "$STORE_DIR" 2>/dev/null || true
+  STORE_DIR="$STORE_DIR" "$NODE" -e '
+    const fs = require("fs");
+    const p = require("path");
+    const dir = process.env.STORE_DIR;
+    const conf = {
+      server: {
+        host: "127.0.0.1",
+        port: 8787,
+        dataFile: p.join(dir, "data", "tasks.json"),
+        archiveFile: p.join(dir, "data", "archive.json"),
+        syncStateFile: p.join(dir, "data", "sync-state.json"),
+        lockFile: p.join(dir, "server.lock"),
+        singleInstance: true
+      },
+      log: { dir: p.join(dir, "logs"), level: "info", keepDays: 14, console: true },
+      sync: {
+        enabled: false,
+        url: "https://dav.jianguoyun.com/dav",
+        username: "",
+        password: "",
+        remoteRoot: "task-backup",
+        hourlyFrom: 6,
+        hourlyTo: 23,
+        keepDays: 7,
+        modKeep: 100,
+        debounceMs: 2000,
+        timeoutMs: 20000,
+        pushOnExit: true
+      }
+    };
+    fs.writeFileSync(process.argv[1], JSON.stringify(conf, null, 2) + "\n", { mode: 0o600 });
+  ' "$CONF" || return 1
+  chmod 600 "$CONF" 2>/dev/null || true
+  return 0
 }
 
 open_browser() {
