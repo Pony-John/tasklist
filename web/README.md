@@ -270,4 +270,16 @@ Node 16 没有全局 `fetch`，因此新增 `server/fetch-node.mjs`（`node:http
 - 遮罩用 `--task-bubble-hover`，与行自身的 hover 底色同源，不会出现色差；
   收起时 `pointer-events:none`，不会挡住任务名的点击/拖拽。
 
+## 1.0.3：新建任务条改为悬停弹出
+
+- `.card__foot` 默认 `max-height:0` + `overflow:hidden` + `opacity:0`，
+  不再常驻占位，卡片底边不会留一条空带子。
+- 鼠标进入卡片（或键盘焦点落进来）时展开：`max-height 0 → 80px`、
+  内边距 `0 → var(--space-2)`、上边框从透明渐变到 `--line`、
+  整体 `translateY(-4px) → 0`，全部走 `--ease-sort`（0.18s），起手快、收尾软。
+- 按钮高度 `26px → 52px`（翻倍）；因为不再占常驻空间，做成一条明显的横条，
+  点击目标更稳。文字仍左对齐，与列表里的任务名同一列。
+- 没有 hover 能力的环境（触屏）用 `@media (hover: none)` 强制常驻显示，
+  避免永远点不到。
+
 

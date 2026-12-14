@@ -38,7 +38,7 @@ const DONE_OPEN_KEY = 'tasklist.doneOpen';
 const DONE_MOVE_DELAY = 400;   // 打勾之后停留 0.4 秒，再挪进折叠区
 
 // 一行版本声明：怀疑"改了没生效"时，看控制台这一行就知道浏览器到底加载了哪版
-console.info('[清单] 前端 1.0.2');
+console.info('[清单] 前端 1.0.3');
 
 const ui = {
   theme: loadTheme(),

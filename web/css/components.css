@@ -194,19 +194,60 @@
   text-align: center;
 }
 
+/* 底部「+ 新建任务」：默认整条收起，不占高度；鼠标进入这张卡片才弹出。
+   收起态是 max-height:0 + overflow:hidden（卡片本身也是 overflow:hidden），
+   所以底边不会留一条空带子；弹出动画走 --ease-sort，起手快、收尾软。 */
 .card__foot {
-  padding: var(--space-2);
-  border-top: 1px solid var(--line);
+  max-height: 0;
+  padding: 0 var(--space-2);
+  border-top: 1px solid transparent;
+  overflow: hidden;
+  opacity: 0;
+  transform: translateY(-4px);
+  pointer-events: none;
+  transition:
+    max-height 0.18s var(--ease-sort, ease),
+    padding 0.18s var(--ease-sort, ease),
+    border-color 0.18s ease,
+    transform 0.18s var(--ease-sort, ease),
+    opacity 0.12s ease;
 }
 
+.card:hover .card__foot,
+.card:focus-within .card__foot {
+  /* 52px 按钮 + 上下 padding + 边框，留一点余量，避免过渡末端被裁 */
+  max-height: 80px;
+  padding: var(--space-2);
+  border-top-color: var(--line);
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+}
+
+/* 按钮本身是 mini 尺寸，这里高度翻倍（26 → 52）：不再占常驻视觉空间，
+   所以可以做成一条明显的横条，点起来也更稳。 */
 .card__foot .btn {
   width: 100%;
+  min-height: 52px;
   justify-content: flex-start;
+  font-size: var(--text-sm);
   color: var(--fg-muted);
 }
 
 .card__foot .btn:hover {
   color: var(--fg);
+}
+
+/* 没有 hover 能力的环境（触屏）里不要把它藏起来，否则永远点不到 */
+@media (hover: none) {
+  .card__foot {
+    max-height: none;
+    padding: var(--space-2);
+    border-top-color: var(--line);
+    opacity: 1;
+    transform: none;
+    pointer-events: auto;
+  }
 }
 
 /* ---------- 任务列表 ----------
