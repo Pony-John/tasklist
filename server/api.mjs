@@ -113,7 +113,14 @@ export function createServer(store, options = {}) {
 
     // ---- 只读
     if (method === 'GET' && routePath === '/health') {
-      return ok({ status: 'ok', ...store.stats(), schema_version: store.snapshot().schema_version });
+      // web=false 表示界面文件缺失（/ 打不开），但接口本身是好的：
+      // 启动脚本据此判断"活着但没法用"，别让它当成正常。
+      return ok({
+        status: 'ok',
+        ...store.stats(),
+        schema_version: store.snapshot().schema_version,
+        web: options.web !== false,
+      });
     }
     if (method === 'GET' && routePath === '/state') return ok(store.snapshot());
     if (method === 'GET' && routePath === '/validate') return ok({ issues: store.validate() });

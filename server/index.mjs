@@ -130,8 +130,27 @@ if (syncCfg.enabled) {
 const webDir = path.resolve(root, 'web');
 const hasWeb = fs.existsSync(path.join(webDir, 'index.html'));
 
+if (!hasWeb) {
+  // 界面文件不在：/ 会 404，但 /api 一切正常，这种"半边活"的故障最难猜。
+  // 直接在启动时就喊出来，并让静态兜底返回一句人话，而不是裸的 NO_ROUTE。
+  boot.error('界面文件缺失', { web: webDir });
+  console.error(`界面文件缺失：${path.join(webDir, 'index.html')}`);
+  console.error('多半是安装包没解全，或程序目录被移动/删掉了一部分。重新解压安装包即可，数据不受影响。');
+}
+
+function serveMissingWeb(req, res) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return false;
+  const url = new URL(req.url ?? '/', 'http://localhost');
+  if (url.pathname.startsWith('/api')) return false;
+  const body = Buffer.from(`界面文件缺失\n\n应是：${path.join(webDir, 'index.html')}\n程序目录：${root}\n\n重新解压安装包后执行：tasklist stop && tasklist open\n数据仍在 ~/.tasklist，不受影响。\n`, 'utf8');
+  res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8', 'content-length': body.length, 'cache-control': 'no-store' });
+  if (req.method === 'HEAD') res.end(); else res.end(body);
+  return true;
+}
+
 const server = createServer(store, {
-  fallback: hasWeb ? serveStatic(webDir) : null,
+  fallback: hasWeb ? serveStatic(webDir) : serveMissingWeb,
+  web: hasWeb,
   sync,
   log,
 });
@@ -148,6 +167,8 @@ server.listen(serverCfg.port, serverCfg.host, () => {
     tasks: stats.tasks,
     alive: stats.alive,
     lock: serverCfg.singleInstance ? serverCfg.lockFile : null,
+    web: hasWeb ? webDir : 'MISSING',
+    app: root,
     sync: syncCfg.enabled ? `${brief.sync.url} ${brief.sync.remoteRoot}` : 'off',
   });
 

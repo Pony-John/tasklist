@@ -74,6 +74,11 @@ Set-Content -Path "$out/VERSION" -Value "$Version (node $NodeVersion, linux-arm6
 $tarball = Join-Path $dist "$name.tar.gz"
 if (Test-Path $tarball) { Remove-Item $tarball -Force }
 & tar -czf $tarball -C $dist $name
+if ($LASTEXITCODE -ne 0) { throw "打包失败（tar exit $LASTEXITCODE）" }
+
+# 6.1 Windows 只能把权限记成 666/777，这里重写成 755/644，省得解压后 ./bin/tasklist 跑不起来
+& node (Join-Path $root 'tools/normalize-tar.mjs') $tarball
+if ($LASTEXITCODE -ne 0) { throw "权限位改写失败（node exit $LASTEXITCODE）" }
 
 # 7. 校验和 + 体积清单
 $hash = (Get-FileHash $tarball -Algorithm SHA256).Hash.ToLower()

@@ -72,6 +72,59 @@ health() {
   ' "$PORT" >/dev/null 2>&1
 }
 
+health_body() {
+  "$NODE" -e '
+    const http = require("http");
+    const req = http.get({ host: "127.0.0.1", port: Number(process.argv[1]), path: "/api/health", timeout: 1500 }, (res) => {
+      let b = "";
+      res.on("data", (d) => { b += d; });
+      res.on("end", () => { process.stdout.write(b); process.exit(0); });
+    });
+    req.on("timeout", () => { req.destroy(); process.exit(1); });
+    req.on("error", () => process.exit(1));
+  ' "$PORT" 2>/dev/null
+}
+
+# 界面文件缺失（老版本没有这个字段，按"没缺"处理）
+web_missing() {
+  case "$(health_body)" in
+    *'"web":false'*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+serving_pid() {
+  pid=""
+  if [ -f "$PID_FILE" ]; then pid=$(cat "$PID_FILE" 2>/dev/null); fi
+  if [ -z "$pid" ] && [ -f "$STORE_DIR/server.lock" ]; then
+    pid=$("$NODE" -e 'try{const l=require(process.argv[1]);process.stdout.write(String(l.pid||""))}catch(e){}' "$STORE_DIR/server.lock" 2>/dev/null)
+  fi
+  printf '%s' "$pid"
+}
+
+# 进程启动命令里的脚本路径（argv[1]）
+pid_app() {
+  [ -r "/proc/$1/cmdline" ] || return 1
+  tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null | sed -n '2p'
+}
+
+# 端口上响应的那一位，是不是当前目录这份程序。
+# 看不到进程信息（无 /proc、权限不足）时按"是"处理，宁可不动手。
+instance_is_ours() {
+  p=$(serving_pid)
+  [ -n "$p" ] || return 1
+  a=$(pid_app "$p" 2>/dev/null) || return 0
+  [ -z "$a" ] && return 0
+  [ "$a" = "$APP" ]
+}
+
+stop_pid() {
+  [ -n "$1" ] || return 0
+  kill "$1" 2>/dev/null || true
+  i=0
+  while [ "$i" -lt 40 ] && health; do sleep 0.25; i=$((i + 1)); done
+}
+
 wait_up() {
   i=0
   while [ "$i" -lt 60 ]; do
@@ -83,7 +136,24 @@ wait_up() {
 }
 
 start_quiet() {
-  if health; then return 0; fi
+  if health; then
+    if ! instance_is_ours; then
+      # 端口被另一份副本占着：最常见的情况是旧版本还在跑，用户以为"新装的不生效"
+      p=$(serving_pid)
+      if [ -z "$p" ]; then
+        echo "端口 $PORT 已有程序在响应，但找不到它的进程号；先关掉占用它的程序再试。" >&2
+        return 1
+      fi
+      echo "端口 $PORT 上跑的是另一份副本（pid $p），先停掉它，改用当前目录这份。" >&2
+      stop_pid "$p"
+    elif ! web_missing; then
+      return 0
+    else
+      # 活着但界面文件不见了：重启一次，让新解压的文件生效
+      echo "服务在跑，但界面文件缺失，重启一次试试。" >&2
+      stop_pid "$(serving_pid)"
+    fi
+  fi
 
   mkdir -p "$DATA_DIR" "$LOG_DIR" 2>/dev/null || true
   # 第一次运行（比如用 .deb 装完直接点图标）时没有配置文件：
@@ -188,6 +258,11 @@ cmd_stop() {
 cmd_status() {
   if health; then
     echo "运行中：$URL"
+    p=$(serving_pid)
+    if [ -n "$p" ]; then
+      a=$(pid_app "$p" 2>/dev/null)
+      echo "  进程 $p${a:+  $a}"
+    fi
     "$NODE" -e '
       const http=require("http");
       http.get({host:"127.0.0.1",port:Number(process.argv[1]),path:"/api/health"},(res)=>{
@@ -195,6 +270,7 @@ cmd_status() {
           try {
             const j=JSON.parse(b);const d=j.data||j;
             console.log("  分组 "+d.groups+" / 任务 "+d.tasks+" / 未删除 "+d.alive+" / schema "+d.schema_version);
+            if (d.web === false) console.log("  ! 界面文件缺失，浏览器只能看到一段错误说明；重新解压安装包后 tasklist stop && tasklist open");
           } catch (e) {
             /* 状态行只是给人看的，解析失败就不打印 */
           }
@@ -213,6 +289,14 @@ cmd_logs() {
 }
 
 cmd_doctor() {
+  echo "== 程序 =="
+  echo "目录 $BASE"
+  if [ -f "$BASE/app/web/index.html" ]; then
+    echo "界面 $BASE/app/web（完整）"
+  else
+    echo "界面缺失：$BASE/app/web/index.html —— 安装包没解全，重新解压后 tasklist stop && tasklist open"
+  fi
+  echo
   echo "== 系统 =="
   uname -m
   if command -v ldd >/dev/null 2>&1; then ldd --version 2>/dev/null | head -n 1; fi
