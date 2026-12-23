@@ -6,6 +6,11 @@
  *
  * 用原生 <dialog>.showModal()：目标浏览器（龙芯浏览器 3.4 / Chromium 138）原生支持，
  * 自带焦点陷阱、Esc 取消、背景不可交互，比自己写遮罩层更稳。
+ * 另外补两件原生不管的事：
+ *   1. 点弹窗外的遮罩 = 取消（只有按下与抬起都在遮罩上才算，拖选文字滑出去不会误关）；
+ *   2. 关窗后浏览器会把焦点还给触发按钮——如果它是任务行/卡片操作区里的按钮，
+ *      那排按钮会因此被 :focus-within / :focus-visible 留住、盖在任务名上。
+ *      所以每次关窗后都把落在这两处的焦点主动放掉。
  */
 
 import { el } from './dom.js';
@@ -13,6 +18,17 @@ import { buildSwatchField } from './swatches.js';
 
 function host() {
   return document.getElementById('dialog');
+}
+
+/**
+ * 关窗后，把浏览器“还给”页面里那排操作按钮的焦点放掉。
+ * 不论取消、Esc 还是点遮罩关窗都走这里：焦点留在行里，那排按钮就会一直盖着任务名。
+ * （放掉后焦点回到页面根，Tab 仍可从头继续键盘操作。）
+ */
+function releaseRowFocus() {
+  const active = document.activeElement;
+  if (!active || typeof active.closest !== 'function') return;
+  if (active.closest('.task, .card__tools')) active.blur();
 }
 
 function buildField(field) {
@@ -55,16 +71,29 @@ export function askForm({ title, description = '', fields = [], submitText = '�
   return new Promise((resolve) => {
     let settled = false;
     let onCancel = null;
+    let pressedBackdrop = false;   // pointerdown 是否落在遮罩上
 
     const finish = (value) => {
       if (settled) return;
       settled = true;
       if (onCancel) dialog.removeEventListener('cancel', onCancel);
+      dialog.removeEventListener('pointerdown', onPointerDown);
+      dialog.removeEventListener('click', onBackdropClick);
       if (dialog.open) dialog.close();
+      releaseRowFocus();
       resolve(value);
     };
 
     onCancel = () => finish(null);
+
+    // 点遮罩 = 取消。按下和抬起都得在遮罩（event.target === dialog）上才算，
+    // 防止在输入框里拖选文字、松手滑到遮罩上时被误关。
+    const onPointerDown = (event) => { pressedBackdrop = event.target === dialog; };
+    const onBackdropClick = (event) => {
+      const hit = pressedBackdrop && event.target === dialog;
+      pressedBackdrop = false;
+      if (hit) finish(null);
+    };
 
     dialog.replaceChildren();
 
@@ -91,6 +120,8 @@ export function askForm({ title, description = '', fields = [], submitText = '�
     });
 
     dialog.addEventListener('cancel', onCancel);
+    dialog.addEventListener('pointerdown', onPointerDown);
+    dialog.addEventListener('click', onBackdropClick);
     dialog.append(form);
     if (dialog.open) dialog.close();
     dialog.showModal();
@@ -112,16 +143,27 @@ export function askConfirm({ title, message = '', confirmText = '确定', danger
   return new Promise((resolve) => {
     let settled = false;
     let onCancel = null;
+    let pressedBackdrop = false;
 
     const finish = (value) => {
       if (settled) return;
       settled = true;
       if (onCancel) dialog.removeEventListener('cancel', onCancel);
+      dialog.removeEventListener('pointerdown', onPointerDown);
+      dialog.removeEventListener('click', onBackdropClick);
       if (dialog.open) dialog.close();
+      releaseRowFocus();
       resolve(value);
     };
 
     onCancel = () => finish(false);
+
+    const onPointerDown = (event) => { pressedBackdrop = event.target === dialog; };
+    const onBackdropClick = (event) => {
+      const hit = pressedBackdrop && event.target === dialog;
+      pressedBackdrop = false;
+      if (hit) finish(false);
+    };
 
     dialog.replaceChildren();
 
@@ -140,6 +182,8 @@ export function askConfirm({ title, message = '', confirmText = '确定', danger
     });
 
     dialog.addEventListener('cancel', onCancel);
+    dialog.addEventListener('pointerdown', onPointerDown);
+    dialog.addEventListener('click', onBackdropClick);
     dialog.append(form);
     if (dialog.open) dialog.close();
     dialog.showModal();

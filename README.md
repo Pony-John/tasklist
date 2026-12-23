@@ -3,7 +3,7 @@
 单人单机的极简任务清单。零依赖 Node 服务 + 一个原生 HTML 页面 + 一个 JSON 文件——
 没有数据库、没有 `npm install`、没有前端构建，`node server/index.mjs` 就是全部。
 
-- **界面**：分组（emoji 图标 + 主题色）、任务三态、完成后 0.4s 落进分组折叠区、删除/完成 1.5s 就地撤销、顶栏回收站
+- **界面**：分组（emoji 图标 + 主题色）、任务三态、完成后 0.4s 落进已完成区（顶栏「显示已完成 / 隐藏已完成」总开关统一控制）、删除/完成 1.5s 就地撤销、顶栏回收站
 - **数据**：`tasks.json` 是唯一事实来源；已完成与已删除各只留最近 30 条，溢出的追加到 `archive.json`
 - **备份**：坚果云 WebDAV，按小时滚动覆盖、云端保留 7 天；归档文件每天最多上传一次
 
@@ -56,7 +56,7 @@ package.json      只有元信息和 scripts，没有依赖
 ## 发布
 
 ```powershell
-pwsh -NoProfile -File tools/build-release.ps1 -Version 1.0.4   # 产物在 dist/
+pwsh -NoProfile -File tools/build-release.ps1 -Version 1.0.5   # 产物在 dist/
 node tools/build-deb.mjs                                       # .deb，在 Linux 上打
 ```
 

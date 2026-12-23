@@ -6,10 +6,10 @@
   <title>极简任务清单</title>
   <!-- 顺序有讲究：tokens 必须最先加载，其余样式只引用它的变量 -->
   <!-- ?v= 是给缓存兜底的：即便某个浏览器忽略了 no-store，改版本号也能拿到新文件 -->
-  <link rel="stylesheet" href="./css/tokens.css?v=1.0.4">
-  <link rel="stylesheet" href="./css/base.css?v=1.0.4">
-  <link rel="stylesheet" href="./css/layout.css?v=1.0.4">
-  <link rel="stylesheet" href="./css/components.css?v=1.0.4">
+  <link rel="stylesheet" href="./css/tokens.css?v=1.0.5">
+  <link rel="stylesheet" href="./css/base.css?v=1.0.5">
+  <link rel="stylesheet" href="./css/layout.css?v=1.0.5">
+  <link rel="stylesheet" href="./css/components.css?v=1.0.5">
 </head>
 <body>
   <header class="topbar">
@@ -19,6 +19,10 @@
       <button type="button" class="trash-entry" id="trash-entry" data-action="open-trash" title="查看已删除的条目，可撤销">
         <span class="trash-entry__label">回收站</span>
         <span class="trash-entry__count" id="trash-count">0</span>
+      </button>
+      <button type="button" class="done-toggle" id="done-toggle" data-action="toggle-show-done" aria-pressed="false" title="在所有分组中显示或隐藏已完成的任务">
+        <span class="done-toggle__dot" aria-hidden="true"></span>
+        <span class="done-toggle__label" id="done-toggle-label">显示已完成</span>
       </button>
       <button type="button" class="btn btn--quiet" data-action="new-group">+ 新建分组</button>
       <button type="button" class="btn btn--quiet" data-action="refresh" title="重新从后端拉取全量数据">刷新</button>
@@ -32,6 +36,6 @@
   <dialog class="dialog" id="dialog"></dialog>
   <div class="toast-stack" id="toasts" aria-live="polite"></div>
 
-  <script type="module" src="./js/main.js?v=1.0.4"></script>
+  <script type="module" src="./js/main.js?v=1.0.5"></script>
 </body>
 </html>

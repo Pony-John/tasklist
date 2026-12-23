@@ -2,7 +2,8 @@
  * 视图层：state → DOM。纯渲染，不 fetch、不弹窗、不改 state。
  *
  * 布局形态：一个平铺画布，每个分组一张卡片（圆角矩形）。
- * 卡片从上到下：帽子（图标 + 分组名）、备注、未完成任务、已完成折叠区、新建按钮。
+ * 卡片从上到下：帽子（图标 + 分组名 + 新建任务/编辑/删除）、未完成任务、
+ * 已完成区（是否显示由顶栏「显示已完成 / 隐藏已完成」总开关统一决定）。
  * 换布局（看板、列表、时间轴）只改这个文件，数据层与状态层不参与。
  */
 
@@ -20,7 +21,8 @@ export function render({ state, ui }) {
     return;
   }
 
-  for (const group of groups) board.append(cardEl(state, group, ui));
+  const showDone = Boolean(ui?.showDone);
+  for (const group of groups) board.append(cardEl(state, group, showDone));
 }
 
 // ---------------------------------------------------------------- 帽子色号
@@ -53,12 +55,11 @@ function accentOf(group) {
 
 // ---------------------------------------------------------------- 卡片
 
-function cardEl(state, group, ui) {
+function cardEl(state, group, showDone) {
   const tone = toneOf(group);
   const accent = accentOf(group);
   const active = activeTasksOf(state, group.group_id);
   const done = doneTasksOf(state, group.group_id);
-  const doneOpen = Boolean(ui?.doneOpen?.has(group.group_id));
   const icon = typeof group.style?.icon === 'string' && group.style.icon ? group.style.icon : null;
 
   const head = el('header', { class: 'card__head' }, [
@@ -77,13 +78,22 @@ function cardEl(state, group, ui) {
         el('h2', { class: 'card__title', text: group.name, title: group.name }),
       ]),
     ]),
+    // 帽子右侧：新建任务在左（比另外两个大一档），编辑、删除在右
     el('div', { class: 'card__tools' }, [
+      el('button', {
+        type: 'button',
+        class: 'btn btn--new',
+        'data-action': 'new-task',
+        'data-group-id': group.group_id,
+        title: `在「${group.name}」里新建任务`,
+        text: '＋ 新建任务',
+      }),
       el('button', {
         type: 'button',
         class: 'btn btn--mini btn--quiet',
         'data-action': 'edit-group',
         'data-id': group.group_id,
-        text: '设置',
+        text: '编辑',
       }),
       group.group_id === '0'
         ? null
@@ -125,41 +135,26 @@ function cardEl(state, group, ui) {
     [
       head,
       list,
-      doneEl(group, done, doneOpen),
-      el('footer', { class: 'card__foot' }, [
-        el('button', {
-          type: 'button',
-          class: 'btn btn--mini btn--quiet',
-          'data-action': 'new-task',
-          'data-group-id': group.group_id,
-          text: '+ 新建任务',
-        }),
-      ]),
+      doneEl(group, done, showDone),
     ],
   );
 }
 
-// ---------------------------------------------------------------- 已完成折叠区
+// ---------------------------------------------------------------- 已完成区
 
 /**
- * 卡片最下方的折叠区：只装已完成的任务。
- * 默认收起，点了才展开；整条按钮的高度是 36px（热区 ≥ 视觉，手指也点得中）。
+ * 卡片最下方的已完成区：只在顶栏总开关打开、且本组确有已完成任务时才渲染。
+ * 开关关着时整段不出现——“已完成 N 项”那一行也不占位置。
  */
-function doneEl(group, done, open) {
-  if (done.length === 0) return null;
+function doneEl(group, done, showDone) {
+  if (!showDone || done.length === 0) return null;
 
-  return el('section', { class: 'done', 'data-open': String(open), 'data-group-id': group.group_id }, [
-    el('button', {
-      type: 'button',
-      class: 'done__toggle',
-      'data-action': 'toggle-done',
-      'data-id': group.group_id,
-      'aria-expanded': String(open),
-    }, [
+  return el('section', { class: 'done', 'data-group-id': group.group_id }, [
+    el('div', { class: 'done__head' }, [
       el('span', { class: 'done__chevron', 'aria-hidden': 'true' }),
       el('span', { class: 'done__label', text: `已完成 ${done.length} 项` }),
     ]),
-    open ? el('ul', { class: 'done__list' }, done.map((task) => taskRow(task, { inDone: true }))) : null,
+    el('ul', { class: 'done__list' }, done.map((task) => taskRow(task, { inDone: true }))),
   ]);
 }
 

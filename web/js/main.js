@@ -4,10 +4,10 @@
  * 这里做三件事：
  *   1. 事件委托：整个页面只有一个 click 监听，靠 data-action 分发。
  *   2. 流程编排：需要弹窗、动画、撤销的动作（新建、编辑、挂起、完成、删除）在这里组织。
- *   3. 界面状态：主题、哪些分组的已完成区是展开的。这些不属于后端事实，所以不放 store。
+ *   3. 界面状态：主题、是否显示已完成。这些不属于后端事实，所以不放 store。
  *
  * 一条重要的约定：数据以服务端为准，动作一发出就立刻重拉 /state。
- * 但“完成”是个例外——为了让用户先看见“打勾、划线”，再看见它飞进折叠区，
+ * 但“完成”是个例外——为了让用户先看见“打勾、划线”，再看见它飞进已完成区，
  * 重绘会被人为挂起 0.4 秒（pendingDone），数据其实早已落库。
  */
 
@@ -34,15 +34,15 @@ import { openTrashPanel, closeTrashPanel, isTrashPanelOpen } from './ui/trash.js
 
 const THEMES = ['light', 'dark', 'contrast'];
 const THEME_KEY = 'tasklist.theme';
-const DONE_OPEN_KEY = 'tasklist.doneOpen';
+const SHOW_DONE_KEY = 'tasklist.showDone';
 const DONE_MOVE_DELAY = 400;   // 打勾之后停留 0.4 秒，再挪进折叠区
 
 // 一行版本声明：怀疑"改了没生效"时，看控制台这一行就知道浏览器到底加载了哪版
-console.info('[清单] 前端 1.0.4');
+console.info('[清单] 前端 1.0.5');
 
 const ui = {
   theme: loadTheme(),
-  doneOpen: loadDoneOpen(),
+  showDone: loadShowDone(),
   pendingDone: new Map(),      // taskId → { timer, groupId, before, rect }
 };
 
@@ -65,6 +65,16 @@ function draw() {
   const state = store.getState();
   render({ state, ui });
   updateTrashBadge(state);
+  updateDoneToggle();
+}
+
+/** 顶栏开关：文案与 aria-pressed 跟着 ui.showDone 走 */
+function updateDoneToggle() {
+  const button = document.getElementById('done-toggle');
+  if (!button) return;
+  button.setAttribute('aria-pressed', String(ui.showDone));
+  const label = document.getElementById('done-toggle-label');
+  if (label) label.textContent = ui.showDone ? '隐藏已完成' : '显示已完成';
 }
 
 function updateTrashBadge(state) {
@@ -153,8 +163,8 @@ function onClick(event) {
       toggleTrashPanel(trigger);
       return;
 
-    case 'toggle-done':
-      toggleDoneSection(id);
+    case 'toggle-show-done':
+      toggleShowDone();
       return;
 
     case 'new-task':
@@ -249,12 +259,11 @@ function toggleTrashPanel(anchor) {
   trashRefresh = panel ? panel.refresh : null;
 }
 
-// ---------------------------------------------------------------- 已完成折叠区
+// ---------------------------------------------------------------- 显示 / 隐藏已完成
 
-function toggleDoneSection(groupId) {
-  if (ui.doneOpen.has(groupId)) ui.doneOpen.delete(groupId);
-  else ui.doneOpen.add(groupId);
-  saveDoneOpen();
+function toggleShowDone() {
+  ui.showDone = !ui.showDone;
+  saveShowDone();
   draw();
 }
 
@@ -291,7 +300,7 @@ async function editGroupFlow(id) {
   const isInbox = group.group_id === '0';
   const currentColor = colorValueOf(group.style);
   const values = await askForm({
-    title: `分组设置「${group.name}」`,
+    title: `编辑分组「${group.name}」`,
     description: isInbox ? '收集箱名称固定，只能改备注与颜色。' : '',
     fields: [
       {
@@ -482,13 +491,18 @@ async function toggleTaskFlow(id) {
     throw error;
   }
 
-  // 0.4 秒后：展开该组的已完成区 → 重绘 → 让这一条从旧位置飞进折叠区
+  // 0.4 秒后：
+  //   显示已完成时 → 重绘，让它从旧位置飞进已完成区；
+  //   隐藏已完成时 → 原地震一下再淡出，重绘后列表里不再有它。
   token.timer = setTimeout(() => {
+    token.timer = null;
     ui.pendingDone.delete(task.task_id);
-    ui.doneOpen.add(task.group_id);
-    saveDoneOpen();
-    draw();
-    playTaskFlip(before, task.task_id);
+    if (ui.showDone) {
+      draw();
+      playTaskFlip(before, task.task_id);
+      return;
+    }
+    leaveRowThenDraw(task.task_id);
   }, DONE_MOVE_DELAY);
 
   // 撤销按钮在“刚点过的那一条旁边”，1.5 秒后自动消失
@@ -509,6 +523,19 @@ async function toggleTaskFlow(id) {
       toast('已取消完成');
     }),
   });
+}
+
+/** 隐藏已完成时：刚打勾的那一行先淡出，再从列表里拿掉，避免“啪”一下凭空消失 */
+function leaveRowThenDraw(taskId) {
+  const row = taskRowEl(taskId);
+  if (!row) {
+    draw();
+    return;
+  }
+  row.classList.add('is-leaving');
+  setTimeout(() => {
+    if (row.isConnected) draw();
+  }, 180);
 }
 
 /** 已完成的条目被再点一下：退回未完成（可直接看到它回到列表里） */
@@ -654,19 +681,18 @@ function cycleTheme() {
 
 // ---------------------------------------------------------------- 界面状态持久化
 
-function loadDoneOpen() {
+function loadShowDone() {
   try {
-    const raw = JSON.parse(localStorage.getItem(DONE_OPEN_KEY) ?? '[]');
-    return new Set(Array.isArray(raw) ? raw.filter((id) => typeof id === 'string') : []);
+    return localStorage.getItem(SHOW_DONE_KEY) === '1';
   } catch {
-    return new Set();
+    return false;
   }
 }
 
-function saveDoneOpen() {
+function saveShowDone() {
   try {
-    localStorage.setItem(DONE_OPEN_KEY, JSON.stringify([...ui.doneOpen]));
+    localStorage.setItem(SHOW_DONE_KEY, ui.showDone ? '1' : '0');
   } catch {
-    /* 存不下就算了，只是下次得重新展开 */
+    /* 存不下就算了，只是下次回到默认的“隐藏已完成” */
   }
 }

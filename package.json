@@ -1,6 +1,6 @@
 {
   "name": "minimal-tasklist",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "private": true,
   "type": "module",
   "description": "极简任务清单：单人单机，一个 JSON 文件，三态任务",
@@ -16,7 +16,7 @@
     "start": "node server/index.mjs",
     "dev": "node server/index.mjs",
     "test": "node server/test.mjs",
-    "build:linux": "pwsh -NoProfile -File tools/build-release.ps1 -Version 1.0.4",
+    "build:linux": "pwsh -NoProfile -File tools/build-release.ps1 -Version 1.0.5",
     "build:deb": "node tools/build-deb.mjs"
   }
 }
