@@ -5,7 +5,7 @@
 ## 启动
 
 ```powershell
-cd C:\Users\topfeel\DoubaoWork\chats\2026-12-04\new-chat
+cd tasklist
 node server/index.mjs
 ```
 
@@ -157,7 +157,7 @@ try {
 标题左边是一个固定的「插槽」：没选图标时显示一个很轻的 `＋`，选了就显示那个 emoji。**占位永远在**，所以有没有图标的卡片标题左边界对齐，扫视时不会参差。
 
 - 点一下弹出浮层（`ui/emoji.js`），8 类共 292 个 emoji，全部是 `ui/emoji-data.js` 里的本地字符串数组 —— 不联网、不引外部图片、离线可用。
-- 选中立刻写 `group.style.icon`（后端存储的同一个字段，见 `server/README.md`），浮层里还有「清除图标」写回 `null`。
+- 选中立刻写 `group.style.icon`（后端存储的同一个字段，见 `docs/server.md`），浮层里还有「清除图标」写回 `null`。
 - 字体走 `--font-emoji`（`"Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji"`），Windows/macOS/安卓都能显示彩色 emoji，不用打包字体文件。
 - 浮层不会溢出屏幕：下方放不下自动翻到上方，左右夹在视口内；点外部、按 Esc、点 × 都能关。
 
@@ -191,7 +191,7 @@ try {
 
 ## 数据侧的配合（这版前端依赖两条后端规则）
 
-1. **主数据只留最近各 30 条**已删除/已完成，多出来的进 `data/archive.json`。所以回收站列表天然不会无限长；归档文件每天最多往云端传一次。细节见 `server/README.md` 的「归档」一节。
+1. **主数据只留最近各 30 条**已删除/已完成，多出来的进 `data/archive.json`。所以回收站列表天然不会无限长；归档文件每天最多往云端传一次。细节见 `docs/server.md` 的「归档」一节。
 2. **每组"未完成"永远排在"已完成"之前**（`sort_index` 的尾部留给已完成）。所以拖拽只算未完成的行，提交排序时前端把已完成 ID 补在尾部（`main.js` 的 `handleTaskDrop`）；后端 `reorderTasks` 也会兜底重排成这个顺序。
 
 ## 怎么扩展功能
@@ -235,7 +235,8 @@ try {
 - 一次只给最后操作的那一条显示撤销。连点两条会同时有两个撤销圈（自动错开位置），各自独立计时。
 - 没有快捷键、没有离线缓存、没有多窗口同步。文档里「当前明确不做」的清单，原样保留。
 
-## 1.0.1：按真实浏览器回退兼容层，运行时降到 Node 16
+## 版本演进
+### 1.0.1：按真实浏览器回退兼容层，运行时降到 Node 16
 
 目标机器上的默认浏览器是**龙芯浏览器 3.4.2082.1**（Chromium 138 内核，3.4.2039.0 起就是 138）。
 它原生支持 `<dialog>` / `showModal()`、`color-mix()`、`conic-gradient()`、`replaceChildren()`、
@@ -258,7 +259,7 @@ Node 16 没有全局 `fetch`，因此新增 `server/fetch-node.mjs`（`node:http
 支持 status/headers/text/json、超时与 AbortSignal），`webdav.mjs` 在没有 `fetch` 时自动使用它。
 业务代码不感知运行时差异；42 个后端测试在 Node 16 与 Node 22 上均全绿。
 
-## 1.0.2：任务名放大，行内操作改为悬浮覆盖
+### 1.0.2：任务名放大，行内操作改为悬浮覆盖
 
 - 新增 `--text-task: 17px`：任务名从正文 14px 提到 17px（+21%），行高 1.4；
   勾选热区从 34 提到 38、圆环 20→22，行内边距 7→9，行间距 8→10，整体同步放大。
@@ -270,7 +271,7 @@ Node 16 没有全局 `fetch`，因此新增 `server/fetch-node.mjs`（`node:http
 - 遮罩用 `--task-bubble-hover`，与行自身的 hover 底色同源，不会出现色差；
   收起时 `pointer-events:none`，不会挡住任务名的点击/拖拽。
 
-## 1.0.3：新建任务条改为悬停弹出
+### 1.0.3：新建任务条改为悬停弹出
 
 - `.card__foot` 默认 `max-height:0` + `overflow:hidden` + `opacity:0`，
   不再常驻占位，卡片底边不会留一条空带子。

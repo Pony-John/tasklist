@@ -5,7 +5,7 @@
 ## 跑起来
 
 ```powershell
-cd C:\Users\topfeel\DoubaoWork\chats\2026-12-04\new-chat
+cd tasklist                 # 仓库根
 node server/index.mjs                 # http://127.0.0.1:8787，数据写 data/tasks.json
 node server/index.mjs --port 9000     # 换端口
 node server/index.mjs --data D:\x.json # 换数据文件
@@ -13,12 +13,12 @@ node server/index.mjs --sync 0        # 临时关闭云端备份，只本地跑
 node server/index.mjs --sync 1        # 强制开启云端备份（覆盖配置里的 enabled）
 node server/index.mjs --config D:\c.json # 换配置文件
 node server/index.mjs --log debug     # 临时把日志开到最详细
-node --test server/test.mjs           # 42 个用例
+node server/test.mjs                   # 42 条断言（别用 node --test，它只报 1 个）
 ```
 
 同一个地址就是前端页面：浏览器打开 `http://127.0.0.1:8787/`。接口在 `/api/*`，其余路径由 `static.mjs` 托管 `web/` 目录。
 
-零依赖，不需要 `npm install`。Node ≥ 18（本机 22.23）。
+零依赖，不需要 `npm install`。Node ≥ 16（发版运行时 16.20.2，兼容 glibc 2.17+；本机 22 也能跑）。
 
 ## 两条接入路线，按需选
 
@@ -288,6 +288,6 @@ data/sync-state.json  同步状态（小时槽位、修改快照计数、上次�
 data/logs/         运行日志（按天轮转，已 gitignore）
 config.example.json   配置模板（可提交）
 config.local.json     本地凭据（已 gitignore，勿提交）
-web/               前端（见 web/README.md）
+web/               前端（见 docs/web.md）
 ```
 

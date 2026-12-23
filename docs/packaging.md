@@ -42,7 +42,7 @@ dist/SHA256SUMS.txt
 - 运行时只保留 `runtime/node/bin/node` 与 `LICENSE`，不打包 npm/npx/corepack。
 - 所有用户状态放 `~/.tasklist`，安装目录只放代码；升级整目录替换即可，数据不受影响。
 - 凭据永远不进包、不进仓库；`install.sh` 只在交互时写入本机 `config.local.json`（600）。
-- 版本号出现的位置：`package.json`、`web/index.html` 的 `?v=`、`web/js/main.js` 的 `console.info`、`VERSION`、`RELEASE-1.0.x.md`。
+- 版本号出现的位置：`package.json`、`web/index.html` 的 `?v=`、`web/js/main.js` 的 `console.info`、`VERSION`、`docs/releases/<版本>.md`。
 - 测试包（不含运行时）用于在 Linux 上验证脚本：
   `tar -czf dist/tasklist-scripts-test.tar.gz -C dist/tasklist-1.0.1-linux-arm64 app bin install.sh uninstall.sh README.txt assets VERSION`
   到目标机后把 `runtime/node/bin/node` 换成系统 node（建议 Node 16）的软链，再 `HOME=/tmp/fh sh install.sh --no-autostart`。

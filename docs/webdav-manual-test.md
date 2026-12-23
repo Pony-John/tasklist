@@ -73,7 +73,7 @@ curl.exe -s -o NUL -w "%{http_code}`n" -u "$A" -X MKCOL "$U/task-backup/mod"
 用你项目里真实的那份 `data/tasks.json`（当前 9,724 字节）：
 
 ```powershell
-$f = "C:\Users\topfeel\DoubaoWork\chats\2026-12-04\new-chat\data\tasks.json"
+$f = "<仓库根>\data\tasks.json"
 
 curl.exe -s -o NUL -w "%{http_code} %{size_upload}`n" -u "$A" `
   -X PUT -H "Content-Type: application/json; charset=utf-8" `

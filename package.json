@@ -4,9 +4,18 @@
   "private": true,
   "type": "module",
   "description": "极简任务清单：单人单机，一个 JSON 文件，三态任务",
+  "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "git+ssh://git@github.com/Pony-John/tasklist.git"
+  },
+  "engines": {
+    "node": ">=16"
+  },
   "scripts": {
     "start": "node server/index.mjs",
-    "test": "node --test server/test.mjs",
+    "dev": "node server/index.mjs",
+    "test": "node server/test.mjs",
     "build:linux": "pwsh -NoProfile -File tools/build-release.ps1 -Version 1.0.4",
     "build:deb": "node tools/build-deb.mjs"
   }
