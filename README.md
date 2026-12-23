@@ -23,13 +23,23 @@ node server/test.mjs      # 42 个断言，改完必须全绿
 
 常用参数：`--port 9000`、`--data /path/tasks.json`、`--config /path/config.json`、`--sync 0|1`、`--log debug`。
 
+## 本机开发环境（麒麟 ARM64）
+
+- 仓库：`~/project/tasklist`；Node 16 运行时：`~/env/node/bin/node`（系统自带 node 4.x 跑不了 ESM）
+- 启停：`tools/tasklist-dev.sh start|stop|restart|status|logs|open|doctor`
+  （`~/.local/bin/tasklist` 软链指向它，终端里直接 `tasklist status` 即可）
+- 开机自启：`~/.config/autostart/tasklist.desktop` → `Exec=/home/user/project/tasklist/tools/tasklist-dev.sh start`
+- 数据 / 配置 / 日志：`~/.tasklist/`，与仓库完全分离
+- 脚本里的仓库路径和 Node 路径都相对自身或 `$HOME` 推导（可用 `TASKLIST_NODE` 覆盖），仓库搬家只需更新软链和 autostart
+
 ## 目录
 
 ```
 server/           后端（零依赖 ESM）：api / store / archive / sync / webdav / static / log / lock
 web/              前端（原生 JS/CSS）：js/core 四层解耦，js/ui 各视图模块
 packaging/linux/  Linux 发布包“源码”：bin/tasklist 启动器、install.sh、uninstall.sh、README.txt、图标
-tools/            构建：build-release.ps1（打 tar.gz）、build-deb.mjs（打 .deb）、normalize-tar.mjs
+tools/            构建：build-release.ps1（打 tar.gz）、build-deb.mjs（打 .deb）、normalize-tar.mjs；
+                  tasklist-dev.sh（本机开发启动器，直接跑仓库源码）
 docs/             文档；源码目录里不再藏 README
 data/             开发时的默认数据目录（.gitignore 只放行 .gitkeep）
 config.example.json   配置样例；真实配置在 ~/.tasklist/config.local.json，不入库
